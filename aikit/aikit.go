@@ -1,0 +1,148 @@
+// Package aikit 把 ai 门面与具体协议适配器装配起来，给宿主一个入口。
+//
+// ★ 为什么单独一层：
+// ai 定义契约，protocol/* 实现契约，二者互不 import（否则成环）。
+// 装配（读密钥、建客户端、挂账本）放在这里，宿主只 import aikit。
+package aikit
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/cdisesx/gollm/ai"
+	"github.com/cdisesx/gollm/llm"
+	"github.com/cdisesx/gollm/llmjournal"
+	dashscope "github.com/cdisesx/gollm/protocol/dashscope"
+	openaip "github.com/cdisesx/gollm/protocol/openai"
+)
+
+// Options 装配选项。
+type Options struct {
+	// Keys 显式密钥覆盖（key = provider.api_key_env 或 protocol；测试用）。
+	Keys map[string]string
+	// Recorder 账本。文本走 Journal 包装，图像/语音走 AddMedia/AddTTS。
+	Recorder *llmjournal.Recorder
+}
+
+// New 从注册表构造能力门面。
+func New(cfg *ai.Config, opts Options) (*ai.Client, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("aikit: 注册表为空")
+	}
+	options := []ai.Option{
+		ai.WithKeys(opts.Keys),
+		ai.WithFactory("openai", openAIFactory(opts.Recorder)),
+		ai.WithFactory("dashscope", dashscopeFactory()),
+	}
+	if opts.Recorder != nil {
+		options = append(options, ai.WithRecorder(journalRecorder{rec: opts.Recorder}))
+	}
+	return ai.New(cfg, options...), nil
+}
+
+// openAIFactory OpenAI 兼容协议：文本能力。生产用 llmjournal.Journal 包装以自动记账。
+func openAIFactory(rec *llmjournal.Recorder) ai.Factory {
+	return func(p ai.Provider, m ai.Model, apiKey string) (ai.Bundle, error) {
+		lc := llm.NewClient(llm.Config{
+			BaseURL: p.BaseURL,
+			APIKey:  apiKey,
+			Model:   m.Model,
+			Timeout: llm.Duration(p.Timeout.Std()),
+		})
+		var completer llm.Completer = lc
+		if rec != nil {
+			j, err := rec.Wrap(m.Model, lc)
+			if err != nil {
+				return ai.Bundle{}, fmt.Errorf("aikit: 包装账本失败（%s）: %w", m.Model, err)
+			}
+			completer = metaBridge{inner: j}
+		}
+		return ai.Bundle{Text: openaip.NewText(completer, m.Model)}, nil
+	}
+}
+
+// dashscopeFactory 百炼原生协议：图像 + 语音。
+func dashscopeFactory() ai.Factory {
+	return func(p ai.Provider, m ai.Model, apiKey string) (ai.Bundle, error) {
+		c := dashscope.New(p.BaseURL, apiKey, timeoutOf(p))
+		b := ai.Bundle{}
+		for _, cap := range m.Capabilities {
+			switch ai.Capability(cap) {
+			case ai.CapImage:
+				b.Image = dashscope.NewImage(c, m)
+			case ai.CapSpeech:
+				b.Speech = dashscope.NewSpeech(c, m)
+			}
+		}
+		return b, nil
+	}
+}
+
+// metaBridge 把 ai.CallMeta 翻译成 llmjournal.Meta，让文本调用也能按场景/会话归集。
+type metaBridge struct {
+	inner llm.Completer
+}
+
+func (b metaBridge) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
+	m := ai.CallMetaFrom(ctx)
+	if m.Scenario != "" || m.Session != "" {
+		ctx = llmjournal.WithMeta(ctx, llmjournal.Meta{Scenario: m.Scenario, SessionID: m.Session})
+	}
+	return b.inner.Complete(ctx, req)
+}
+
+// journalRecorder 把 ai.Recorder 适配到 llmjournal 的四类计量账本。
+type journalRecorder struct {
+	rec *llmjournal.Recorder
+}
+
+func (j journalRecorder) RecordMedia(e ai.MediaEntry) {
+	kind := llmjournal.KindImage
+	if e.Kind == "video" {
+		kind = llmjournal.KindVideo
+	}
+	status := llmjournal.StatusOK
+	if e.Status != "ok" {
+		status = llmjournal.StatusServiceFault
+	}
+	j.rec.AddMedia(llmjournal.MediaInput{
+		Kind:         kind,
+		Model:        e.Model,
+		Scenario:     e.Scenario,
+		Units:        e.Units,
+		Unit:         e.Unit,
+		PricePerUnit: e.PricePerUnit,
+		CostYuan:     e.CostYuan,
+		BizID:        e.BizID,
+		Session:      e.Session,
+		Status:       status,
+		Error:        e.Error,
+		ElapsedMs:    e.ElapsedMs,
+		Prompt:       e.Prompt,
+	})
+}
+
+func (j journalRecorder) RecordSpeech(e ai.SpeechEntry) {
+	status := llmjournal.StatusOK
+	if e.Status != "ok" {
+		status = llmjournal.StatusServiceFault
+	}
+	j.rec.AddTTS(llmjournal.TTSInput{
+		Model:     e.Model,
+		Chars:     e.Chars,
+		Voice:     e.Voice,
+		Scenario:  e.Scenario,
+		Session:   e.Session,
+		Status:    status,
+		Error:     e.Error,
+		ElapsedMs: e.ElapsedMs,
+	})
+}
+
+func timeoutOf(p ai.Provider) time.Duration {
+	if d := p.Timeout.Std(); d > 0 {
+		return d
+	}
+	return 120 * time.Second
+}

@@ -1,0 +1,178 @@
+// Package ai 是 gollm 的能力门面：把「文本 / 图像 / 视频 / 语音 / 向量」抽象成
+// 互相独立的能力接口，并用注册表把「模型别名 → 供应商 → 协议适配器」串起来。
+//
+// ★ 为什么不是一个 Model 大接口（2.0 方案 §4.2）：
+//
+//	供应商能力并不整齐（DeepSeek 只有文本，阿里四类都有，字节原生协议又不同）。
+//	定义包含全部方法的 Model 接口，会让每个适配器写一堆 ErrUnsupported，
+//	把「能力差异」变成运行时错误；多接口 + 注册表声明，能在选型时就拒绝。
+//
+// ★ 边界：本包只负责「怎么和模型说话、说一次多少钱」，不知道「为什么说」。
+// 业务场景、提示词内容、工作流编排都在宿主。
+package ai
+
+import (
+	"context"
+	"time"
+)
+
+// Capability 能力标识。注册表用它声明模型能做什么，路由用它选定实现。
+type Capability string
+
+const (
+	CapText   Capability = "text"
+	CapImage  Capability = "image"
+	CapVideo  Capability = "video"
+	CapSpeech Capability = "speech"
+	CapEmbed  Capability = "embed"
+)
+
+// ValidCapability 判断能力名是否合法（注册表加载时校验）。
+func ValidCapability(c Capability) bool {
+	switch c {
+	case CapText, CapImage, CapVideo, CapSpeech, CapEmbed:
+		return true
+	}
+	return false
+}
+
+// Usage 一次调用的用量。计量单位按能力不同：文本/向量=token，图像=张，视频=秒，语音=字符。
+type Usage struct {
+	Unit             string
+	PromptTokens     int
+	CompletionTokens int
+	CacheHitTokens   int
+	Chars            int
+	Images           int
+	Seconds          float64
+}
+
+// ImageRef 一张参考图。三者择一：URL / Data（原始字节）/ Path（本地路径，由宿主导入）。
+// ★ 协议适配器只消费 URL 或 Data；Path 的存在是为了让宿主不必自己读文件。
+type ImageRef struct {
+	URL  string
+	Path string
+	Data []byte
+	MIME string
+}
+
+// AudioRef 一段参考音频（音色复刻用）。语义同 ImageRef。
+type AudioRef struct {
+	URL  string
+	Path string
+	Data []byte
+	MIME string
+}
+
+// Message 一条对话消息。Images 非空时按多模态块发送。
+type Message struct {
+	Role   string // system | user | assistant
+	Text   string
+	Images []ImageRef
+}
+
+// TextRequest 文本生成请求。
+type TextRequest struct {
+	Model           string    // 别名或注册表 key；空 = 用 aliases.text
+	System          []string  // 系统提示（可多条，按顺序拼）
+	Messages        []Message // 对话消息
+	JSONMode        bool      // 要求 JSON 输出
+	MaxTokens       int
+	Temperature     *float64
+	DisableThinking bool // 结构化抽取等场景关闭推理，避免思考吃掉预算
+}
+
+// TextResponse 文本生成结果。
+type TextResponse struct {
+	Content string
+	Model   string // 供应商实际返回的模型名（可能带版本后缀）
+	Usage   Usage
+	Elapsed time.Duration
+}
+
+// ImageRequest 图像生成请求。
+type ImageRequest struct {
+	Model  string
+	Prompt string
+	Refs   []ImageRef // 参考图（支持多图参考的模型才用得上）
+	Size   string     // 如 "1024*1024"；空 = 供应商默认
+	N      int        // 生成张数；0 = 1
+}
+
+// ImageItem 一张生成结果。URL 与 Data 二选一（多数供应商返回 URL）。
+type ImageItem struct {
+	URL    string
+	Data   []byte
+	MIME   string
+	Width  int
+	Height int
+}
+
+// ImageResponse 图像生成结果。
+type ImageResponse struct {
+	Items []ImageItem
+	Model string
+	Usage Usage
+}
+
+// SpeechRequest 语音合成请求。
+type SpeechRequest struct {
+	Model       string
+	Voice       string // 供应商音色 ID（来自 Design/Clone 或系统预置）
+	Text        string
+	Format      string  // mp3 | wav | pcm | opus；空 = mp3
+	Rate        float64 // 语速 [0.5, 2.0]；0 = 不传
+	Instruction string  // 自由指令（自然语言描述语气），优先于固定情绪枚举
+}
+
+// SpeechResponse 语音合成结果。多数供应商返回 24h 有效的下载 URL。
+type SpeechResponse struct {
+	AudioURL string
+	Data     []byte
+	MIME     string
+	Model    string
+	Usage    Usage
+}
+
+// VoiceDesignRequest 文字描述造音色。
+type VoiceDesignRequest struct {
+	Model       string
+	Prompt      string   // 声音描述（供应商有长度限制，适配器校验）
+	PreviewText string   // 预览文本；供应商通常要求 15~200 字
+	Lang        []string // 语种提示，如 ["zh"]
+}
+
+// VoiceCloneRequest 参考音频复刻音色。
+type VoiceCloneRequest struct {
+	Model string
+	Audio AudioRef
+	Lang  []string
+}
+
+// VoiceRef 生成出的音色引用。
+type VoiceRef struct {
+	Provider string
+	VoiceID  string
+	Model    string // 驱动音色的 TTS 模型（须与后续合成一致）
+}
+
+// ============================================================================
+// 能力接口（多接口，不造上帝对象）
+// ============================================================================
+
+// Text 文本生成能力。
+type Text interface {
+	Generate(ctx context.Context, req TextRequest) (TextResponse, error)
+}
+
+// Image 图像生成能力。
+type Image interface {
+	Generate(ctx context.Context, req ImageRequest) (ImageResponse, error)
+}
+
+// Speech 语音能力（合成 + 造音色 + 复刻）。
+type Speech interface {
+	Synth(ctx context.Context, req SpeechRequest) (SpeechResponse, error)
+	Design(ctx context.Context, req VoiceDesignRequest) (VoiceRef, error)
+	Clone(ctx context.Context, req VoiceCloneRequest) (VoiceRef, error)
+}

@@ -219,3 +219,57 @@ gollm/
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## 2.0 新增：能力内核（`ai` / `protocol/*` / `aikit`）
+
+`llm` 仍然只是「OpenAI 兼容 chat」。当你需要**文本 + 图像 + 语音**统一入口时，用 `aikit`：
+
+```go
+cfg, err := ai.LoadConfig("config/providers.json")
+client, err := aikit.New(cfg, aikit.Options{Recorder: rec})   // rec 可为 nil
+
+ctx = ai.WithCallMeta(ctx, ai.CallMeta{Scenario: "film.image", Session: "wk_1"})
+
+txt, _ := client.Text("")          // 别名 text
+img, _ := client.Image("")         // 别名 image
+sp, _  := client.Speech("")        // 别名 speech
+
+out, err := txt.Generate(ctx, ai.TextRequest{
+    System:   []string{"你是分镜解析器"},
+    Messages: []ai.Message{{Role: "user", Text: "…"}},
+    JSONMode: true,
+})
+```
+
+### 设计要点
+
+- **多能力接口**：`Text` / `Image` / `Speech` 互相独立；没有 `Model` 大接口，避免空实现。
+- **能力按模型声明**：注册表里每条模型写 `capabilities`；请求能力不匹配时**不发请求**直接拒绝。
+- **协议决定适配器**：`openai`（DeepSeek/通义兼容/方舟兼容/Ollama）、`dashscope`（语音设计复刻、Qwen-Image）等。
+- **一本账**：文本走 `llmjournal.Journal`（token/缓存），图像/语音走 `AddMedia`/`AddTTS`。
+- **协议层不读文件**：参考图只接受 URL 或已读入字节，由宿主负责 IO。
+
+### 注册表（`config/providers.json`）
+
+```json
+{
+  "schema_version": 2,
+  "providers": {
+    "deepseek": { "protocol": "openai", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY" },
+    "dashscope": { "protocol": "dashscope", "base_url": "https://dashscope.aliyuncs.com", "api_key_env": "DASHSCOPE_API_KEY" }
+  },
+  "models": {
+    "text.fast": { "provider": "deepseek", "model": "deepseek-chat", "capabilities": ["text"], "features": ["json_mode"] },
+    "image.standard": { "provider": "dashscope", "model": "qwen-image", "capabilities": ["image"], "price_per_unit": 0.1, "unit": "张" },
+    "speech.voice": { "provider": "dashscope", "model": "cosyvoice-v3.5-plus", "capabilities": ["speech"], "features": ["synth","design","clone"] }
+  },
+  "aliases": { "text": "text.fast", "image": "image.standard", "speech": "speech.voice" }
+}
+```
+
+### 兼容性
+
+`llm` 与 `llmjournal` 的公开 API **未改动**；`ai` / `protocol` / `aikit` 为纯新增。
+既有项目（企微机器人、素材库）不需要任何修改。
