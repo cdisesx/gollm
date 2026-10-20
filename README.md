@@ -273,3 +273,82 @@ out, err := txt.Generate(ctx, ai.TextRequest{
 
 `llm` 与 `llmjournal` 的公开 API **未改动**；`ai` / `protocol` / `aikit` 为纯新增。
 既有项目（企微机器人、素材库）不需要任何修改。
+
+---
+
+## 2.0 新增：提示词机制（`prompt`）
+
+提示词是**资产**，不是字符串。`prompt` 提供解析、变量契约、渲染、指纹与锁文件；**内容由业务仓库维护**。
+
+```go
+reg, err := prompt.Load("prompts")          // 扫描 *.prompt，任何一份有错即整体失败
+r, err := reg.Render("intent.route", map[string]string{"topic": "做个三集短剧"})
+
+ctx = ai.WithCallMeta(ctx, ai.CallMeta{
+    Scenario: r.Scene,
+    Prompt:   r.Fingerprint,                // 指纹会自动进账本（Record.prompt）
+})
+out, err := txt.Generate(ctx, ai.TextRequest{System: r.System, Messages: toMessages(r)})
+```
+
+### 文件格式（`.prompt`，零依赖自定义格式）
+
+```
+# 井号开头是人类说明，解析器忽略
+# 注释只能独占一行；以下单值指令不支持行尾注释
+# @id 必须与路径一致：intent/route.prompt
+@id intent.route
+@version v1
+@desc 把一句话映射到封闭意图枚举
+@model text.fast
+# @scene 是账本场景，缺省用 id
+@scene intent_route
+@var topic required 用户原话
+@var scene default=works 当前页面
+@example user 做个三集短剧
+@example assistant {"intent":"work.create","confidence":0.9}
+@output {"type":"object","required":["intent"]}
+====== system
+你是意图路由器，只输出 JSON。
+====== user
+用户说：{{topic}}
+====== end
+```
+
+为什么不用 JSON/YAML：JSON 写多行提示词要转义、不能注释；YAML 要引依赖且缩进报错难读。
+自定义格式换来三件事：正文可整段复制、报错带**文件:行号**、零依赖。
+
+### 严格性（这是本包的主要价值）
+
+| 情况 | 行为 |
+| --- | --- |
+| 正文用了未声明的 `{{x}}` | 加载期报错，指到行 |
+| 声明了变量但正文没用 | 加载期报错（死契约） |
+| `@id` 与文件路径不一致 | 加载期报错（复制模板忘改 ID） |
+| 头部混入正文（`======` 之前写了文字） | 加载期报错 |
+| 渲染时缺必填 | 报错并**点名变量** |
+| 渲染时传了未声明变量 | 报错（通常是把 `topic` 写成 `topics`） |
+| 同一 ID 出现两份 | 加载期报错（版本并存会让"跑的是哪版"变成玄学） |
+
+### 指纹与锁文件
+
+`Spec.Fingerprint()` = 内容 sha256 前 16 位，覆盖版本、变量契约、示例、schema、system/user 正文。
+`Lock` 把 `id → {version, fingerprint}` 落成文件提交进仓库，`Registry.Check(lock)` 返回四类漂移：
+
+- `added` / `removed` / `version` / **`content`（版本号没变但内容变了，最危险）**
+
+```go
+lock := reg.BuildLock()
+lock.Save("prompts/prompt.lock")            // 发版时显式更新
+drifts := reg.Check(loaded)                  // CI 里比对
+```
+
+### 评测
+
+评测集是 jsonl，`expect` 走子集匹配（多给字段不算错）：
+
+```json
+{"vars":{"topic":"做个三集短剧"},"expect":{"intent":"work.create"},"note":"新建项目"}
+```
+
+评测跑在业务侧（`aiprompt.Eval`），库只提供 `Spec.Render` 与指纹。

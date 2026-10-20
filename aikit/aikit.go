@@ -86,8 +86,12 @@ type metaBridge struct {
 
 func (b metaBridge) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
 	m := ai.CallMetaFrom(ctx)
-	if m.Scenario != "" || m.Session != "" {
-		ctx = llmjournal.WithMeta(ctx, llmjournal.Meta{Scenario: m.Scenario, SessionID: m.Session})
+	if m.Scenario != "" || m.Session != "" || m.Prompt != "" {
+		ctx = llmjournal.WithMeta(ctx, llmjournal.Meta{
+			Scenario:  m.Scenario,
+			SessionID: m.Session,
+			Prompt:    m.Prompt,
+		})
 	}
 	return b.inner.Complete(ctx, req)
 }

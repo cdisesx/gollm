@@ -130,6 +130,11 @@ type Meta struct {
 	// 用它承载「项目 / 任务 ID」，
 	// 便于按一次生成任务把跨多个调用点的成本串起来。
 	SessionID string
+	// Prompt 提示词版本指纹（prompt.Spec.Fingerprint）。
+	//
+	// 为什么进账本：同一场景换一版提示词，成本与效果都可能变；
+	// 没有指纹，事后只能靠"大概那天改过"来回忆。
+	Prompt string
 	// Attempt 同一逻辑调用内的第几次尝试（1 起）。契约失败重试时递增。
 	Attempt int
 }
@@ -151,6 +156,9 @@ func WithMeta(ctx context.Context, m Meta) context.Context {
 	}
 	if m.SessionID != "" {
 		cur.SessionID = m.SessionID
+	}
+	if m.Prompt != "" {
+		cur.Prompt = m.Prompt
 	}
 	if m.Attempt > 0 {
 		cur.Attempt = m.Attempt

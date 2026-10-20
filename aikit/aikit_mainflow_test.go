@@ -125,3 +125,57 @@ func TestAikitEndToEnd(t *testing.T) {
 		t.Fatalf("语音账本不符: %+v", tts)
 	}
 }
+
+// TestPromptFingerprintReachesLedger 跨包契约：ai.CallMeta.Prompt → llmjournal.Meta → Record.Prompt。
+//
+// 这条链断了不会报错，只会让「换了一版提示词之后成本/效果变化」永远无法归因，
+// 所以必须有测试钉住。
+func TestPromptFingerprintReachesLedger(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"model":"deepseek-chat","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfg, err := ai.ParseConfig([]byte(fmt.Sprintf(`{
+	  "schema_version": 2,
+	  "providers": { "ds": { "protocol": "openai", "base_url": %q, "api_key_env": "DS_KEY" } },
+	  "models": { "text.fast": { "provider": "ds", "model": "deepseek-chat", "capabilities": ["text"] } },
+	  "aliases": { "text": "text.fast" }
+	}`, srv.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := llmjournal.NewRecorder(llmjournal.Config{Enabled: false, Prices: llmjournal.DefaultPriceTable()})
+	defer rec.Close()
+	client, err := aikit.New(cfg, aikit.Options{Keys: map[string]string{"DS_KEY": "k"}, Recorder: rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt, err := client.Text("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := ai.WithCallMeta(context.Background(), ai.CallMeta{
+		Scenario: "intent_route",
+		Session:  "s1",
+		Prompt:   "a1b2c3d4e5f60718",
+	})
+	if _, err := txt.Generate(ctx, ai.TextRequest{Messages: []ai.Message{{Role: "user", Text: "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := rec.Recent(1)
+	if len(recs) != 1 {
+		t.Fatalf("应有 1 条记录，实际 %d", len(recs))
+	}
+	r := recs[0]
+	if r.Prompt != "a1b2c3d4e5f60718" {
+		t.Fatalf("指纹未进账本：%q", r.Prompt)
+	}
+	if r.Scenario != "intent_route" || r.Session != "s1" {
+		t.Fatalf("场景/会话丢失：%q / %q", r.Scenario, r.Session)
+	}
+}

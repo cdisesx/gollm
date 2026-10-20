@@ -82,6 +82,7 @@ type CallMeta struct {
 	Scenario string // 业务场景（成本看板的唯一功能维度）
 	Session  string // 项目/任务标识，用于把跨多次调用归堆
 	BizID    string // 业务对象 ID（镜头/候选），对账锚点
+	Prompt   string // 提示词版本指纹（未用受管提示词时留空）
 }
 
 type metaKey struct{}
@@ -97,6 +98,9 @@ func WithCallMeta(ctx context.Context, m CallMeta) context.Context {
 	}
 	if m.BizID != "" {
 		cur.BizID = m.BizID
+	}
+	if m.Prompt != "" {
+		cur.Prompt = m.Prompt
 	}
 	return context.WithValue(ctx, metaKey{}, cur)
 }

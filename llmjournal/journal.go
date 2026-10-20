@@ -169,6 +169,8 @@ type Record struct {
 	// --- 调用来源（运维标注，见 meta.go）---
 	Scenario string `json:"scenario"`
 	Session  string `json:"session,omitempty"`
+	// Prompt 提示词版本指纹（空 = 未使用受管提示词，例如自由拼接的临时调用）。
+	Prompt string `json:"prompt,omitempty"`
 
 	// --- 模型 ---
 	ModelReq  string `json:"model_req"`            // 请求的模型名
@@ -429,6 +431,7 @@ func (j *Journal) buildRecord(ctx context.Context, callID uint64, req llm.Reques
 		Attempt:     attempt,
 		Scenario:    scenario,
 		Session:     m.SessionID,
+		Prompt:      m.Prompt,
 		ModelReq:    j.model,
 		ModelResp:   resp.Model,
 		Messages:    req.Messages,
