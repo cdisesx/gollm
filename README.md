@@ -3,7 +3,7 @@
 一个**零第三方依赖**的 Go LLM 客户端库，包含两大能力：
 
 1. **`llm`** —— OpenAI 兼容协议的最小客户端抽象 + **统一化配置**（一份 JSON 管理多个模型客户端）。
-2. **`llmjournal`** —— **用量监控插件**：token 计数 + 成本账（单价表 / 分时计价 / 缓存命中）+ 落盘日记 + 看板查询/导出。
+2. **`llmjournal`** —— **用量监控插件**：token / 字符 / 张数 / 秒数四类计量，成本账（单价表 / 分时计价 / 缓存命中）+ 落盘日记 + 看板查询/导出 + 最近调用观测。
 
 从多个真实生产项目（企业微信机器人、音频生成 MCP、素材库管理）的 LLM 客户端中提炼，是三代演进的合并最优版。
 
@@ -15,12 +15,17 @@
 - **统一配置**：`Config` + `Registry` + `ParseRegistry`，一份 JSON 管理文本/视觉等多个模型，支持思考开关、默认参数。
 - **用量监控**：装饰器包装 `Completer`，业务代码零改动；token 计数与落盘解耦（关了日志仍能看成本）。
 - **成本账**：单价表支持缓存命中价、分时计价、前缀匹配；成本在记录时算死，改价不改历史。
+- **四类计量**：LLM（token）、TTS（字符）、文生图（张）、视频（秒）记在同一本账，`cost_source=counted` 可直接对账。
+- **调用观测**：`Recent(limit)` 取内存环最近调用（图片自动截断），`Find(callID)` 回读落盘原记录（含原始 base64）。
 - **旁路不阻塞**：落盘走单写协程 + 有界队列，队列满即丢弃并计数，绝不影响业务响应。
 
 ## 快速开始
 
 ```go
 import (
+	"context"
+	"time"
+
 	"github.com/cdisesx/gollm/llm"
 	"github.com/cdisesx/gollm/llmjournal"
 )
@@ -55,7 +60,32 @@ ov, _ := rec.Overview(time.Now(), "today") // 今日总览
 _ = rec.ExportCSV(w, llmjournal.Filter{})  // 导出对账
 ```
 
-完整示例见 [`examples/basic/main.go`](examples/basic/main.go)。
+图 / 视频 / TTS 记账（数量自数，可直接对账）：
+
+```go
+// 文生图：1 张 × 0.10 元
+rec.AddMedia(llmjournal.MediaInput{
+	Kind: llmjournal.KindImage, Model: "qwen-image-2.1-turbo",
+	Units: 1, Unit: "张", PricePerUnit: 0.10, CostYuan: 0.10,
+	Prompt: "…实际提交的提示词…", BizID: "shot_01",
+})
+
+// 视频：15 秒 × 0.30 元
+rec.AddMedia(llmjournal.MediaInput{
+	Kind: llmjournal.KindVideo, Model: "wan3.0-video",
+	Units: 15, Unit: "秒", PricePerUnit: 0.30, CostYuan: 4.50,
+	Resolution: "480P", BizID: "scene_01:c_123",
+})
+
+// TTS：按输入字符计费
+rec.AddTTS(llmjournal.TTSInput{Model: "cosyvoice-v3.5-plus", Chars: 120, Voice: "v_xxx"})
+
+// 观测：最近调用（倒序）/ 按 call_id 取完整记录
+for _, r := range rec.Recent(20) { _ = r }
+full, ok := rec.Find(callID)
+```
+
+完整示例见 [`examples/basic/main.go`](examples/basic/main.go)，voicevault 的接入说明见 [`docs/voicevault-integration.md`](docs/voicevault-integration.md)。
 
 ## 统一化配置
 

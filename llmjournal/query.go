@@ -1,12 +1,23 @@
 // query.go —— 成本看板的数据层：扫日记文件 → 筛选 / 分页 / 聚合 / 导出 CSV。
 //
+// 需求（PRD §六 + FR-5/6/7）：
+//
+//	总览：今日 / 本周 / 本月成本 + 按场景 / 按模型分布
+//	列表：时间 / 场景 / 模型 / prompt / completion / 成本 / 耗时 / 状态，可按条件筛选分页
+//	导出：筛选结果 → CSV（供与百炼账单人工核对）
+//
 // 设计要点：
 //
-//	① 数据源就是 JSONL 日记本身，不另建库/索引：日记已经是"每次调用一行、只增不改"
-//	   的账本，再存一份聚合表就多了一处可能与原始记录不一致的地方。
-//	② 按日期文件裁剪扫描范围：llm-YYYYMMDD.jsonl 的命名本身带日期。
-//	③ 行长度不设上限：用 bufio.Reader.ReadString('\n')，多长的行都能吃。
-//	④ 不把全文塞给前端：列表只回 RecordSummary（不含 messages/output）。
+//	① **数据源就是 JSONL 日记本身**，不另建库/另建索引：日记已经是
+//	   "每次调用一行、只增不改"的账本，再存一份聚合表就多了一处可能与
+//	   原始记录不一致的地方 —— 看板最不能犯的错就是"数字对不上日记"。
+//	② **按日期文件裁剪扫描范围**：`llm-YYYYMMDD.jsonl` 的命名本身带日期，
+//	   查"本月"就只读本月那 31 个文件，不扫全量历史。
+//	③ **行长度不设上限**：directing 单次输出可达 32k token（上百 KB 一行），
+//	   bufio.Scanner 默认 64KB 上限会直接报 "token too long" 并让整页空白。
+//	   这里用 bufio.Reader.ReadString('\n')，多长的行都能吃。
+//	④ **不把全文塞给前端**：列表只回 RecordSummary（不含 messages/output），
+//	   否则一页 20 条就能推几百 KB 文本到浏览器。
 package llmjournal
 
 import (
@@ -23,7 +34,11 @@ import (
 	"time"
 )
 
-// unmarshalRecord 解析一行日记。看板只读不改（日记只增不改）。
+// unmarshalRecord 解析一行日记。
+//
+// ★ 单独抽一层：后续 Record 若加字段（如 cost 系列），旧数据反序列化后
+// 新字段为零值，序列化时再写回就"补 0"—— 所以看板只读不改，
+// 任何"顺手修一下旧记录"的念头都要在这里被挡住（PRD §七：只增不改）。
 func unmarshalRecord(line string, rec *Record) error {
 	return json.Unmarshal([]byte(line), rec)
 }
@@ -32,17 +47,22 @@ func unmarshalRecord(line string, rec *Record) error {
 // 查询条件
 // ============================================================================
 
+// 分页上限（PRD §七 性能：单页 ≤ 100 条）。
 const (
 	DefaultPageSize = 20
 	MaxPageSize     = 100
-	// maxScanLines 单次查询最多解析的记录行数。触顶时返回 Truncated=true，
-	// 由前端提示"结果已按最近 N 条截断"，不静默截断（静默截断会让成本合计偏小）。
+	// maxScanLines 单次查询最多解析的记录行数（防止误查全量历史把内存吃满）。
+	//
+	// ★ 触顶时**不做静默截断**：返回 Truncated=true，由前端明确提示
+	//	"结果已按最近 N 条截断，请缩小时间范围" —— 静默截断会导致
+	//	"成本合计偏小"，而对账场景下偏小比缺失更危险。
 	maxScanLines = 200_000
 )
 
 // Filter 查询条件（零值 = 不限）。
 type Filter struct {
-	From time.Time // 日期区间（本地时区，含首含尾）。零值 = 不限
+	// From / To 日期区间（本地时区，含首含尾）。零值 = 不限。
+	From time.Time
 	To   time.Time
 	// Scenario / Model / Status 精确匹配；空 = 不限。
 	Scenario string
@@ -53,6 +73,7 @@ type Filter struct {
 	PageSize int
 }
 
+// normalize 补齐分页默认值并做边界收敛。
 func (f Filter) normalize() Filter {
 	if f.Page <= 0 {
 		f.Page = 1
@@ -66,29 +87,47 @@ func (f Filter) normalize() Filter {
 	return f
 }
 
+// active 是否有任何生效的筛选条件（CSV 文件名/提示用）。
+func (f Filter) active() bool {
+	return !f.From.IsZero() || !f.To.IsZero() ||
+		f.Scenario != "" || f.Model != "" || f.Status != ""
+}
+
 // ============================================================================
 // 结果类型
 // ============================================================================
 
-// RecordSummary 列表行（不含输入输出全文）。
+// RecordSummary 列表行（**不含**输入输出全文）。
 type RecordSummary struct {
 	TS       string `json:"ts"`
 	CallID   uint64 `json:"call_id"`
 	Attempt  int    `json:"attempt"`
 	Scenario string `json:"scenario"`
-	Session  string `json:"session,omitempty"`
-	Model    string `json:"model"` // 实际计价模型（resp 优先）
-
-	Status               string  `json:"status"`
-	PromptTokens         int     `json:"prompt_tokens"`
-	PromptCacheHitTokens int     `json:"prompt_cache_hit_tokens,omitempty"`
-	CompletionTokens     int     `json:"completion_tokens"`
-	TotalTokens          int     `json:"total_tokens"`
-	UsageSource          string  `json:"usage_source"`
-	PriceTier            string  `json:"price_tier,omitempty"`
-	CostYuan             float64 `json:"cost_yuan"`
-	CostSource           string  `json:"cost_source"`
-	ElapsedMs            int64   `json:"elapsed_ms"`
+	// Kind 记录类型：llm / tts（历史记录无该字段，一律按 llm）
+	Kind    string `json:"kind,omitempty"`
+	Session string `json:"session,omitempty"`
+	Model   string `json:"model"` // 实际计价模型（resp 优先）
+	// Chars 语音合成的输入字符数（仅 tts 有意义）
+	Chars int    `json:"chars,omitempty"`
+	Voice string `json:"voice,omitempty"`
+	// Units/Unit 媒体生成数量与单位（图=张，视频=秒）；LLM/TTS 记录为空。
+	Units        int     `json:"units,omitempty"`
+	Unit         string  `json:"unit,omitempty"`
+	PricePerUnit float64 `json:"price_per_unit,omitempty"`
+	Resolution   string  `json:"resolution,omitempty"`
+	BizID        string  `json:"biz_id,omitempty"`
+	Status       string  `json:"status"`
+	PromptTokens int     `json:"prompt_tokens"`
+	// PromptCacheHitTokens 输入中命中缓存的 token 数（DeepSeek 才有；0 = 不区分）
+	PromptCacheHitTokens int    `json:"prompt_cache_hit_tokens,omitempty"`
+	CompletionTokens     int    `json:"completion_tokens"`
+	TotalTokens          int    `json:"total_tokens"`
+	UsageSource          string `json:"usage_source"`
+	// PriceTier 本次计价档位：standard / offpeak（分时计价时才有意义）
+	PriceTier  string  `json:"price_tier,omitempty"`
+	CostYuan   float64 `json:"cost_yuan"`
+	CostSource string  `json:"cost_source"`
+	ElapsedMs  int64   `json:"elapsed_ms"`
 }
 
 // ListResult 分页列表结果。
@@ -97,7 +136,7 @@ type ListResult struct {
 	Total     int             `json:"total"`
 	Page      int             `json:"page"`
 	PageSize  int             `json:"page_size"`
-	Truncated bool            `json:"truncated"` // 扫描触顶
+	Truncated bool            `json:"truncated"` // 扫描触顶（结果只覆盖最近 N 条）
 }
 
 // Period 一段区间的聚合值。
@@ -106,11 +145,14 @@ type Period struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
-
+	// Chars 语音合成输入字符数（与 token 不可相加，单独展示）
+	Chars             int     `json:"chars"`
 	CostYuan          float64 `json:"cost_yuan"`
 	EstimatedCostYuan float64 `json:"estimated_cost_yuan"` // 其中估算口径部分（不可对账）
 	UnpricedCalls     int     `json:"unpriced_calls"`
-	RecomputedCalls   int     `json:"recomputed_calls"` // 读取时按当前单价补算的条数
+	// RecomputedCalls 本区间内"落盘时没算出钱、读取时按当前单价补算"的条数。
+	// ★ 单独计数而不是悄悄算进去：补算金额会随单价变，用户需要知道哪些是补的。
+	RecomputedCalls int `json:"recomputed_calls"`
 }
 
 // Bucket 一维聚合桶（场景 / 模型）。
@@ -125,40 +167,54 @@ type Overview struct {
 	Week  Period `json:"week"`
 	Month Period `json:"month"`
 
+	// Range 当前选中区间的聚合（与 ByScenario / ByModel 口径一致）。
 	Range    Period `json:"range"`
 	RangeKey string `json:"range_key"` // today / week / month / all
-	From     string `json:"from"`
-	To       string `json:"to"`
+	From     string `json:"from"`      // 选中区间起（YYYY-MM-DD）
+	To       string `json:"to"`        // 选中区间止（YYYY-MM-DD）
 
 	ByScenario []Bucket `json:"by_scenario"`
 	ByModel    []Bucket `json:"by_model"`
 
+	// Truncated 扫描触顶（区间内记录过多，聚合只覆盖最近 maxScanLines 条）。
 	Truncated bool `json:"truncated"`
-	Scanned   int  `json:"scanned"`
+	// Scanned 实际解析的记录条数（排障用：与日记行数对得上才说明没漏读）
+	Scanned int `json:"scanned"`
 }
 
 // ============================================================================
 // 时间区间
 // ============================================================================
 
+// dateLayout 日记文件与区间用的日期格式。
 const dateLayout = "2006-01-02"
 
+// dayStart 当天零点（本地时区）。
 func dayStart(t time.Time) time.Time {
 	y, m, d := t.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
 }
 
+// weekStart 本周一零点（ISO 周，周一为首日）。
+//
+// ★ 为什么不用"今天减 6 天"：那样"本周成本"会随查询时刻滑动，
+// 周一早上看到的"本周"里混着上周的钱，和"周报"口径对不上。
 func weekStart(t time.Time) time.Time {
 	d := dayStart(t)
-	off := (int(d.Weekday()) + 6) % 7 // 转成"距本周一的天数"
+	// Go 的 Weekday 从 Sunday=0 开始；转成"距本周一的天数"
+	off := (int(d.Weekday()) + 6) % 7
 	return d.AddDate(0, 0, -off)
 }
 
+// monthStart 本月一号零点。
 func monthStart(t time.Time) time.Time {
 	y, m, _ := t.Date()
 	return time.Date(y, m, 1, 0, 0, 0, 0, t.Location())
 }
 
+// resolveRange 把 rangeKey 解析成 [from, to] 日期（含首含尾）。
+//
+//	"today" / "week" / "month" / "all"（all = 不限下界，上界到今天）
 func resolveRange(key string, now time.Time) (from, to time.Time, norm string) {
 	today := dayStart(now)
 	switch strings.ToLower(strings.TrimSpace(key)) {
@@ -171,6 +227,7 @@ func resolveRange(key string, now time.Time) (from, to time.Time, norm string) {
 	case "", "all":
 		return time.Time{}, today, "all"
 	default:
+		// 无法识别的取值 → 按月度口径（与看板默认一致），不静默变成全量
 		return monthStart(now), today, "month"
 	}
 }
@@ -179,12 +236,14 @@ func resolveRange(key string, now time.Time) (from, to time.Time, norm string) {
 // 文件枚举与扫描
 // ============================================================================
 
+// dateOf 取记录的日期（本地时区）；解析失败返回零值。
 func dateOf(ts string) (time.Time, bool) {
 	if ts == "" {
 		return time.Time{}, false
 	}
 	t, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
+		// 兼容手写的无时区格式（历史数据 / 手工补录）
 		if t2, err2 := time.Parse("2006-01-02T15:04:05", ts); err2 == nil {
 			return t2, true
 		}
@@ -193,6 +252,9 @@ func dateOf(ts string) (time.Time, bool) {
 	return t, true
 }
 
+// listLogFiles 列出目录下 [from, to] 内的日记文件（按日期升序）。
+//
+// from 为零值 = 不限下界。
 func (r *Recorder) listLogFiles(from, to time.Time) []string {
 	if r.dir == "" {
 		return nil
@@ -213,7 +275,7 @@ func (r *Recorder) listLogFiles(from, to time.Time) []string {
 		raw := strings.TrimSuffix(strings.TrimPrefix(e.Name(), fileNamePrefix), fileNameSuffix)
 		d, perr := time.ParseInLocation(compactDateLayout, raw, time.Local)
 		if perr != nil {
-			continue
+			continue // 不是本包的命名规则 → 不碰
 		}
 		if !to.IsZero() && d.After(dayStart(to)) {
 			continue
@@ -232,7 +294,10 @@ func (r *Recorder) listLogFiles(from, to time.Time) []string {
 }
 
 // scanFile 逐行解析一个日记文件，对每行调用 fn。
-// 解析失败跳过该行并计数（半行是进程被强杀时已知可能），但不整体报错。
+//
+// ★ 返回 (行数, 是否触顶, 错误)。解析失败**跳过该行并计数**而不是整体报错：
+// 半行（进程被强杀时最后一行）是已知可能，为它让整个看板打不开不值得，
+// 但跳过必须留痕（返回 badLines），否则"总数比日记少"会找不到原因。
 func scanFile(path string, startLine int, fn func(rec Record)) (lines int, badLines int, err error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -252,7 +317,7 @@ func scanFile(path string, startLine int, fn func(rec Record)) (lines int, badLi
 				lines++
 				var rec Record
 				if uerr := unmarshalRecord(trimmed, &rec); uerr != nil {
-					badLines++
+					badLines++ // 半行 / 损坏行：跳过但计数
 				} else {
 					fn(rec)
 				}
@@ -267,35 +332,60 @@ func scanFile(path string, startLine int, fn func(rec Record)) (lines int, badLi
 	}
 }
 
+// errScanLimit 扫描触顶哨兵（区分"正常读完"与"被上限截断"）。
 var errScanLimit = fmt.Errorf("llmjournal: 扫描达到上限 %d 行", maxScanLines)
 
-// effectiveCost 返回看板上应当显示的成本与口径。
-// ① 已算出金额（billed/estimated）→ 原样返回，绝不重算。
-// ② 无内容（none 且无 token）→ 0/none。
-// ③ 其余（unpriced / 旧日志无 cost 字段）→ 用当前单价表临时补算，标 recomputed。
+// effectiveCost 返回**看板上应当显示**的成本与口径。
+//
+// 规则（顺序即优先级）：
+//
+//	① 已经算出过金额（billed / estimated / counted）→ 原样返回，绝不重算。
+//	   —— 这是「改价不改历史」的落点：单价怎么调，已记的账都不动。
+//	② 明确无内容（cost_source=none 且无 token / 无字符）→ 0 / none。
+//	③ 其余（unpriced：写入时没配单价；或旧日志：根本没有 cost 字段）
+//	   → 用**当前**单价表，按记录自身的 tokens / 字符 / 时刻临时补算，
+//	     口径标 recomputed。
+//
+// ★ 为什么补算 ③ 是对的：那些记录当时因为"单价表还没填"而记成 0，
+//
+//	它们不是"花了 0 元"，而是"当时没记"。永久显示 0 会让历史月份的
+//	成本凭空少一块，而用户刚补好单价却发现旧账不变，只会以为功能坏了。
 func (r *Recorder) effectiveCost(rec Record, at time.Time) (float64, string, string) {
 	switch rec.CostSource {
-	case CostSourceBilled, CostSourceEstimated:
+	case CostSourceBilled, CostSourceEstimated, CostSourceCounted:
 		return rec.CostYuan, rec.CostSource, rec.PriceTier
 	case CostSourceNone:
 		return 0, CostSourceNone, ""
 	}
-	if rec.PromptTokens == 0 && rec.CompletionTokens == 0 {
+	// 无任何可计内容（如纯失败且无输入）→ 不是"缺配置"
+	if rec.PromptTokens == 0 && rec.CompletionTokens == 0 && rec.Chars == 0 {
 		return 0, CostSourceNone, ""
 	}
 	t := r.prices.Load()
 	if t == nil {
 		return 0, costSourceOrUnpriced(rec.CostSource), ""
 	}
+
+	// TTS：按输入字符补算（不分时段）
+	if rec.Kind == KindTTS {
+		if cost, _, ok := t.TTSCost(rec.ModelReq, rec.Chars); ok {
+			return cost, CostSourceRecomputed, ""
+		}
+		return 0, CostSourceUnpriced, ""
+	}
+	// LLM：resp 名优先、req 名兜底（与写入时同一套回退逻辑）
 	for _, cand := range distinctModels(rec.ModelResp, rec.ModelReq) {
 		if cost, tier, ok := t.CostAt(cand, rec.PromptTokens, rec.PromptCacheHitTokens,
 			rec.CompletionTokens, at); ok {
+			// 档位一起带出来：补算的记录同样要显示「谷」，
+			// 否则「夜里这条为什么便宜一半」在页面上无从解释。
 			return cost, CostSourceRecomputed, tier
 		}
 	}
 	return 0, CostSourceUnpriced, ""
 }
 
+// costSourceOrUnpriced 旧记录可能没有 cost_source（空串）→ 统一归到 unpriced 展示。
 func costSourceOrUnpriced(s string) string {
 	if s == "" {
 		return CostSourceUnpriced
@@ -303,6 +393,15 @@ func costSourceOrUnpriced(s string) string {
 	return s
 }
 
+// kindOf 记录类型（空串 = 历史 LLM 记录）。
+func kindOf(rec Record) string {
+	if rec.Kind == "" {
+		return KindLLM
+	}
+	return rec.Kind
+}
+
+// summaryOf 从完整记录抽取列表行（含成本补算）。
 func (r *Recorder) summaryOf(rec Record, at time.Time) RecordSummary {
 	effCost, effSource, effTier := r.effectiveCost(rec, at)
 	model := rec.ModelResp
@@ -314,7 +413,15 @@ func (r *Recorder) summaryOf(rec Record, at time.Time) RecordSummary {
 		CallID:               rec.CallID,
 		Attempt:              rec.Attempt,
 		Scenario:             rec.Scenario,
+		Kind:                 kindOf(rec),
 		Session:              rec.Session,
+		Chars:                rec.Chars,
+		Voice:                rec.Voice,
+		Units:                rec.Units,
+		Unit:                 rec.Unit,
+		PricePerUnit:         rec.PricePerUnit,
+		Resolution:           rec.Resolution,
+		BizID:                rec.BizID,
 		Model:                model,
 		Status:               rec.Status,
 		PromptTokens:         rec.PromptTokens,
@@ -329,6 +436,7 @@ func (r *Recorder) summaryOf(rec Record, at time.Time) RecordSummary {
 	}
 }
 
+// match 记录是否满足筛选条件。
 func (f Filter) match(rec Record, d time.Time) bool {
 	if !f.From.IsZero() && d.Before(dayStart(f.From)) {
 		return false
@@ -352,10 +460,18 @@ func (f Filter) match(rec Record, d time.Time) bool {
 // 功能一：历史列表（分页 + 筛选）
 // ============================================================================
 
-// List 按条件分页查询历史记录（按调用开始时刻倒序）。
+// List 按条件分页查询历史记录（**按调用开始时刻倒序**：最近一次在最上面）。
 //
-// ★ 不直接依赖文件内追加顺序：日记按调用结束顺序 append，而 ts 记调用开始时刻，
-// 并发场景下追加顺序≠时间顺序，需显式排序。
+// ★ 为什么不能直接依赖"文件内追加顺序"：
+//
+//	日记是按**调用结束**顺序 append 的，而 ts 记的是**调用开始**时刻。
+//	并发场景（本项目任务本就是异步并行的）里，10:00 发起、10:30 完成的调用
+//	会排在 10:05 发起、10:06 完成的调用之后 —— 直接倒着读文件，
+//	"最新在前"就是错的，而页面看起来毫无异常。
+//	⇒ 先收集命中的摘要，再按 ts 显式排序，最后分页。
+//
+// 内存：只收集摘要（不含输入输出全文），单条约 200B；扫描上限 20 万条，
+// 最坏约几十 MB，对一个内部看板可以接受。
 func (r *Recorder) List(f Filter) (ListResult, error) {
 	f = f.normalize()
 	res := ListResult{Page: f.Page, PageSize: f.PageSize, Items: []RecordSummary{}}
@@ -402,12 +518,15 @@ func (r *Recorder) List(f Filter) (ListResult, error) {
 	return res, nil
 }
 
+// readFileRecords 读一个文件的所有记录（保持文件内顺序）。
 func readFileRecords(path string) ([]Record, bool, error) {
 	var recs []Record
 	_, _, err := scanFile(path, 0, func(rec Record) { recs = append(recs, rec) })
 	if err != nil && err != errScanLimit {
 		return recs, false, err
 	}
+	// ★ 触顶说明该文件当天就超过 20 万行：保留全部已读（已按全局上限截断），
+	//	由上层置 Truncated 提示"请缩小时间范围"，不静默假装数据完整。
 	return recs, err == errScanLimit, nil
 }
 
@@ -416,6 +535,8 @@ func readFileRecords(path string) ([]Record, bool, error) {
 // ============================================================================
 
 // Overview 统计今日 / 本周 / 本月成本与选中区间的分布。
+//
+// rangeKey 见 resolveRange；now 可注入（测试需要固定"今天"）。
 func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 	var ov Overview
 	today := dayStart(now)
@@ -424,12 +545,17 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 	rFrom, rTo, norm := resolveRange(rangeKey, now)
 	ov.RangeKey = norm
 
+	// 扫描下界 = 今日/本周/本月/选中区间 四者最早的起点。
+	//
+	// ★ rangeKey=all（rFrom 为零值）时必须**放开下界**：否则"全部"只会从
+	// 本月 1 号开始扫，"上个月的钱"永远看不见 —— 这种"看起来查全部、
+	// 实际只查本月"的错，页面上完全没有迹象。
 	scanFrom := mStart
 	if wStart.Before(scanFrom) {
 		scanFrom = wStart
 	}
 	if rFrom.IsZero() {
-		scanFrom = time.Time{} // rangeKey=all 必须放开下界
+		scanFrom = time.Time{}
 	} else if rFrom.Before(scanFrom) {
 		scanFrom = rFrom
 	}
@@ -443,6 +569,7 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 		p.PromptTokens += rec.PromptTokens
 		p.CompletionTokens += rec.CompletionTokens
 		p.TotalTokens += rec.TotalTokens
+		p.Chars += rec.Chars
 		cost, src, _ := r.effectiveCost(rec, at)
 		p.CostYuan += cost
 		switch src {
@@ -462,6 +589,7 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 				return
 			}
 			day := dayStart(d)
+			// 今日 / 本周 / 本月（互不排斥，各算各的）
 			if day.Equal(today) {
 				addPeriod(&ov.Today, rec, d)
 			}
@@ -471,6 +599,7 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 			if !day.Before(mStart) && !day.After(today) {
 				addPeriod(&ov.Month, rec, d)
 			}
+			// 选中区间（"all" 时下界不限）
 			if (rFrom.IsZero() || !day.Before(rFrom)) && !day.After(rTo) {
 				addPeriod(&ov.Range, rec, d)
 				model := rec.ModelResp
@@ -503,6 +632,7 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 	return ov, nil
 }
 
+// incBucket 累加一个分布桶（成本同样走补算）。
 func incBucket(m map[string]*Period, key string, rec Record, at time.Time, r *Recorder) {
 	if key == "" {
 		key = ScenarioUnknown
@@ -516,6 +646,7 @@ func incBucket(m map[string]*Period, key string, rec Record, at time.Time, r *Re
 	p.PromptTokens += rec.PromptTokens
 	p.CompletionTokens += rec.CompletionTokens
 	p.TotalTokens += rec.TotalTokens
+	p.Chars += rec.Chars
 	cost, src, _ := r.effectiveCost(rec, at)
 	p.CostYuan += cost
 	switch src {
@@ -528,6 +659,8 @@ func incBucket(m map[string]*Period, key string, rec Record, at time.Time, r *Re
 	}
 }
 
+// sortBuckets map → 切片，按成本降序（成本相同按调用数、再按键名），
+// 让"最烧钱的功能"永远排第一。
 func sortBuckets(m map[string]*Period) []Bucket {
 	out := make([]Bucket, 0, len(m))
 	for k, v := range m {
@@ -549,17 +682,20 @@ func sortBuckets(m map[string]*Period) []Bucket {
 // 功能三：导出 CSV（对账用）
 // ============================================================================
 
+// csvHeader 导出列（与列表一致 + 单价快照，便于逐条复算）。
 var csvHeader = []string{
-	"时间", "call_id", "尝试", "场景", "会话", "请求模型", "实际模型", "状态",
+	"时间", "call_id", "尝试", "场景", "类型", "会话/项目", "请求模型", "实际模型", "状态",
 	"prompt_tokens", "completion_tokens", "total_tokens", "usage_source",
-	"缓存命中tokens",
+	"缓存命中tokens", "字符数",
 	"成本(元)", "成本口径", "计价档位",
 	"输入单价(元/千tok)", "输出单价(元/千tok)", "缓存命中单价(元/千tok)",
-	"耗时(ms)",
+	"字符单价(元/千字符)", "耗时(ms)",
 }
 
 // ExportCSV 把筛选结果写成 CSV（最多 maxExportRows 行，按时间倒序）。
-// ★ 写 UTF-8 BOM：Excel（尤其中文 Windows 版）不加 BOM 会把中文表头读成乱码。
+//
+// ★ 写 UTF-8 BOM：Excel（尤其中文 Windows 版）不加 BOM 会把中文表头读成乱码，
+// 而这张表的唯一用途就是拿去和别人对账 —— 打开是乱码等于没导出。
 func (r *Recorder) ExportCSV(w io.Writer, f Filter) (int, error) {
 	f2 := f
 	f2.Page, f2.PageSize = 1, maxExportRows
@@ -587,8 +723,12 @@ func (r *Recorder) ExportCSV(w io.Writer, f Filter) (int, error) {
 	return len(rows), nil
 }
 
+// maxExportRows 单次导出上限（防止一次点导出把整年数据拉进内存）。
 const maxExportRows = 50_000
 
+// exportRows 生成 CSV 行（按调用时刻倒序，与列表同口径）。
+//
+// 含单价快照，保证导出文件能逐条复算金额（对账的唯一依据）。
 func (r *Recorder) exportRows(f Filter) ([][]string, error) {
 	type row struct {
 		at   time.Time
@@ -620,6 +760,7 @@ func (r *Recorder) exportRows(f Filter) ([][]string, error) {
 				strconv.FormatUint(rec.CallID, 10),
 				strconv.Itoa(rec.Attempt),
 				rec.Scenario,
+				kindOf(rec),
 				rec.Session,
 				rec.ModelReq,
 				model,
@@ -629,12 +770,14 @@ func (r *Recorder) exportRows(f Filter) ([][]string, error) {
 				strconv.Itoa(rec.TotalTokens),
 				rec.UsageSource,
 				strconv.Itoa(rec.PromptCacheHitTokens),
+				strconv.Itoa(rec.Chars),
 				strconv.FormatFloat(cost, 'f', 6, 64),
 				costSrc,
 				costTier,
 				strconv.FormatFloat(rec.PriceInPerKTok, 'f', 6, 64),
 				strconv.FormatFloat(rec.PriceOutPerKTok, 'f', 6, 64),
 				strconv.FormatFloat(rec.PriceCachePerKTok, 'f', 6, 64),
+				strconv.FormatFloat(rec.PriceCharPerK, 'f', 6, 64),
 				strconv.FormatInt(rec.ElapsedMs, 10),
 			}})
 		}
@@ -649,4 +792,43 @@ func (r *Recorder) exportRows(f Filter) ([][]string, error) {
 		out = append(out, rw.cols)
 	}
 	return out, nil
+}
+
+// Find 按 call_id（可带 ts）读取**完整记录**（含原始 data URI，用于查看发给模型的图片）。
+//
+// ★ 为什么必须带 ts 或取最后一条：call_id 是**进程内自增**，进程重启后从 1 重来，
+// 同一个 ID 在历史日志里会重复出现。早期实现返回"第一条匹配"，于是重启后点详情
+// 会读到上一次运行的旧记录（表现为"提示词/参数全空"，而列表却有内容）。
+//
+// 规则：
+//   - ts 非空 → 精确匹配 (call_id, ts)，返回该条；
+//   - ts 为空 → 遍历全部文件，保留**最后一条**匹配（即最新进程/最新写入）。
+func (r *Recorder) Find(callID uint64, ts string) (Record, bool) {
+	now := r.now()
+	files := r.listLogFiles(now.AddDate(0, 0, -3), now)
+	var found Record
+	ok := false
+	for _, path := range files {
+		_, _, err := scanFile(path, 0, func(rec Record) {
+			if rec.CallID != callID {
+				return
+			}
+			if ts != "" {
+				if rec.TS == ts {
+					found = rec
+					ok = true
+				}
+				return
+			}
+			found = rec
+			ok = true
+		})
+		if err != nil && err != errScanLimit {
+			continue
+		}
+		if ok && ts != "" {
+			return found, true
+		}
+	}
+	return found, ok
 }
