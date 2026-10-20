@@ -59,6 +59,13 @@ const (
 	ScenarioVideoGen = "video_gen"
 	// ScenarioAssetParse 资产图片识别（视觉模型看图分类，按 token 计费）。
 	ScenarioAssetParse = "asset_parse"
+	// ScenarioScriptExtract 剧本智能搜：从自然语言需求抽取检索清单（纯文本）。
+	//
+	// ★ 与 asset_parse 分开的原因：两者都是「素材库」功能，但一个是看图、一个是读字，
+	//	单价与耗量量级不同；混在一栏就看不出「搜一次花多少、解析一张花多少」。
+	ScenarioScriptExtract = "script_extract"
+	// ScenarioScriptRank 剧本智能搜：候选精选排序（可选回环，纯文本）。
+	ScenarioScriptRank = "script_rank"
 	// ScenarioTTSSynth 语音合成（TTS：声纹生成后的配音合成）。
 	//
 	// ★ 单独一个场景而不是并进 timedub_*：它按**字符**计费、
@@ -88,6 +95,8 @@ func AllScenarios() []string {
 		ScenarioImageGen,
 		ScenarioVideoGen,
 		ScenarioAssetParse,
+		ScenarioScriptExtract,
+		ScenarioScriptRank,
 		ScenarioTTSSynth,
 		ScenarioUnknown,
 	}
