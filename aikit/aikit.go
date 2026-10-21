@@ -78,6 +78,9 @@ func dashscopeFactory() ai.Factory {
 				b.Image = dashscope.NewImage(c, m)
 			case ai.CapSpeech:
 				b.Speech = dashscope.NewSpeech(c, m)
+				// 复刻要先把手上的音频换成供应商能取的 URL，所以语音能力
+				// 天然需要上传；图像/纯文本模型不需要。
+				b.Upload = dashscope.NewUploader(c)
 			case ai.CapText:
 				// 配错的典型症状是「模型明明存在却报不支持能力」，很难查。
 				// 这里直接指出改法，而不是留给调用方猜。

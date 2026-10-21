@@ -14,6 +14,9 @@ type Bundle struct {
 	Text   Text
 	Image  Image
 	Speech Speech
+	// Upload 可选：把字节上传到供应商临时存储换一个可读 URL。
+	// 只有需要「供应商来取文件」的能力（如音色复刻）才实现它。
+	Upload FileUploader
 }
 
 // Factory 协议适配器工厂：由宿主导入具体协议包后注册。
@@ -300,6 +303,21 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "...(truncated)"
+}
+
+// Upload 取得某模型关联的上传能力。
+//
+// 归属在语音 bundle 上：目前只有音色复刻需要「供应商来取文件」。
+// 找不到时返回 Unsupported 而不是空指针——让调用方拿到能读的错误。
+func (c *Client) Upload(model string) (FileUploader, error) {
+	b, _, _, err := c.bundle(model, CapSpeech)
+	if err != nil {
+		return nil, err
+	}
+	if b.Upload == nil {
+		return nil, Unsupported("", model, "该模型未实现文件上传（只有语音能力需要）")
+	}
+	return b.Upload, nil
 }
 
 // DescribeModel 生成一行人类可读描述（日志/CLI 用）。

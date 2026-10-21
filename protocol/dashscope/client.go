@@ -42,6 +42,16 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 
 // postJSON 发一次 JSON 请求并解析；错误统一映射为 ai.Error。
 func (c *Client) postJSON(ctx context.Context, path string, payload, out any) error {
+	return c.postJSONH(ctx, path, payload, out, nil)
+}
+
+// postJSONH 带额外请求头的版本。
+//
+// ★ 为什么要它：百炼对 oss:// 资源有单独开关——
+// 传 oss:// 地址时必须带 `X-DashScope-OssResourceResolve: enable`，
+// 否则报 "audio url should start with http or https"（看起来像地址写错了，
+// 实际是少了这个头）。这类「隐式开关」只能靠实测踩出来。
+func (c *Client) postJSONH(ctx context.Context, path string, payload, out any, hdrs map[string]string) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return &ai.Error{Kind: ai.KindBadContract, Detail: "marshal: " + err.Error()}
@@ -52,6 +62,9 @@ func (c *Client) postJSON(ctx context.Context, path string, payload, out any) er
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	for k, v := range hdrs {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {

@@ -149,6 +149,20 @@ type VoiceCloneRequest struct {
 	Lang  []string
 }
 
+// FileUploader 把字节上传到供应商的临时存储，得到一个供应商自己可读的 URL。
+//
+// ★ 收字节而不是路径：协议层不碰文件系统（同 ImageRef 的约定）。
+// 宿主负责读盘、判大小与 MIME；协议层只负责搬运与签名。
+//
+// ★ 为什么要它：音色复刻只收公网可访问的 URL（DashScope 的 create_voice
+// 直接拒收本地路径），中间必须有这一步。临时存储通常 24~48h 有效，
+// 所以只适合作「一次性换取」的桥梁，不能当产物的存储。
+type FileUploader interface {
+	// Upload 上传一份字节，model 表示「这份文件将用于哪个模型」
+	// （供应商据此决定存储位置与配额）。
+	Upload(ctx context.Context, model, name string, data []byte) (string, error)
+}
+
 // VoiceRef 生成出的音色引用。
 type VoiceRef struct {
 	Provider string

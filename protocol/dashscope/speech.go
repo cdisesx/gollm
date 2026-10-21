@@ -101,7 +101,7 @@ func (s *speechAdapter) Design(ctx context.Context, req ai.VoiceDesignRequest) (
 		input["language_hints"] = req.Lang
 	}
 	payload := map[string]any{"model": "voice-enrollment", "input": input}
-	return s.createVoice(ctx, payload)
+	return s.createVoice(ctx, payload, nil)
 }
 
 // Clone 参考音频复刻音色。
@@ -123,17 +123,22 @@ func (s *speechAdapter) Clone(ctx context.Context, req ai.VoiceCloneRequest) (ai
 		input["language_hints"] = req.Lang
 	}
 	payload := map[string]any{"model": "voice-enrollment", "input": input}
-	return s.createVoice(ctx, payload)
+	// oss:// 资源必须显式开启解析，否则被当成非法 URL。
+	var hdrs map[string]string
+	if strings.HasPrefix(req.Audio.URL, "oss://") {
+		hdrs = map[string]string{"X-DashScope-OssResourceResolve": "enable"}
+	}
+	return s.createVoice(ctx, payload, hdrs)
 }
 
-func (s *speechAdapter) createVoice(ctx context.Context, payload any) (ai.VoiceRef, error) {
+func (s *speechAdapter) createVoice(ctx context.Context, payload any, hdrs map[string]string) (ai.VoiceRef, error) {
 	var resp struct {
 		Output struct {
 			VoiceID string `json:"voice_id"`
 		} `json:"output"`
 		RequestID string `json:"request_id"`
 	}
-	if err := s.client.postJSON(ctx, "/api/v1/services/audio/tts/customization", payload, &resp); err != nil {
+	if err := s.client.postJSONH(ctx, "/api/v1/services/audio/tts/customization", payload, &resp, hdrs); err != nil {
 		return ai.VoiceRef{}, decorate(err, s.model)
 	}
 	if resp.Output.VoiceID == "" {
