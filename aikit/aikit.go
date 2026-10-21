@@ -8,6 +8,7 @@ package aikit
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cdisesx/gollm/ai"
@@ -63,6 +64,10 @@ func openAIFactory(rec *llmjournal.Recorder) ai.Factory {
 }
 
 // dashscopeFactory 百炼原生协议：图像 + 语音。
+//
+// ★ 文本**不在这里实现**：原生协议的端点（/api/v1/services/...）不做 chat，
+// 而是另有一套 OpenAI 兼容端点（/compatible-mode/v1）。同一家厂商两个 provider
+// 是正常做法，比在原生适配器里硬塞一个 chat 实现干净得多。
 func dashscopeFactory() ai.Factory {
 	return func(p ai.Provider, m ai.Model, apiKey string) (ai.Bundle, error) {
 		c := dashscope.New(p.BaseURL, apiKey, timeoutOf(p))
@@ -73,6 +78,13 @@ func dashscopeFactory() ai.Factory {
 				b.Image = dashscope.NewImage(c, m)
 			case ai.CapSpeech:
 				b.Speech = dashscope.NewSpeech(c, m)
+			case ai.CapText:
+				// 配错的典型症状是「模型明明存在却报不支持能力」，很难查。
+				// 这里直接指出改法，而不是留给调用方猜。
+				return ai.Bundle{}, fmt.Errorf(
+					"aikit: %s 声明了 text 能力，但 dashscope 原生协议不实现 chat；"+
+						"请为它单独配一个 protocol=openai 的 provider，base_url 用 %s/compatible-mode/v1",
+					m.Model, strings.TrimRight(p.BaseURL, "/"))
 			}
 		}
 		return b, nil

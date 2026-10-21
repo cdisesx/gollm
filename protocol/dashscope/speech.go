@@ -25,8 +25,18 @@ func (s *speechAdapter) Synth(ctx context.Context, req ai.SpeechRequest) (ai.Spe
 		return ai.SpeechResponse{}, &ai.Error{Kind: ai.KindBadContract, Model: s.model.Model, Detail: "text 为空"}
 	}
 	input := map[string]any{"text": req.Text}
-	if req.Voice != "" {
-		input["voice"] = req.Voice
+	// 音色：请求优先，其次用注册表里的默认值（params.voice）。
+	//
+	// ★ 为什么必须允许默认值：cosyvoice 对「模型 + 音色」这一对是强校验的，
+	// 不传 voice 直接报 418（错误体只有 "Engine return error code: 418"，
+	// 完全看不出是音色缺失），而 v3 系列的音色名与 v2 不通用。
+	// 让模型自带一个已验证可用的默认音色，才能做到「不传参数也能出声」。
+	voice := req.Voice
+	if voice == "" && s.model.Params != nil {
+		voice = s.model.Params["voice"]
+	}
+	if voice != "" {
+		input["voice"] = voice
 	}
 	if req.Instruction != "" {
 		input["instruction"] = req.Instruction
