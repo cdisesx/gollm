@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,4 +106,50 @@ func TestMainFlow(t *testing.T) {
 			t.Errorf("缓存命中应被 clamp 到 10，got %d", resp.CacheHitTokens)
 		}
 	})
+}
+
+// TestMessageRoundTrip 消息的 JSON 往返：纯文本保持字符串、多模态还原成块数组。
+//
+// ★ 后者是账本回读的关键：日记把请求原样落盘，带图消息的 content 是数组；
+//
+//	UnmarshalJSON 缺失时整行解析失败，调用方只能当坏行跳过 —— 于是
+//	「日志里有、观测页没有」这种最难查的不一致就出现了。
+func TestMessageRoundTrip(t *testing.T) {
+	// 纯文本：线上报文必须仍是 "content":"..."，一个字节都不变
+	raw, err := json.Marshal(Text(RoleUser, "你好"))
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if string(raw) != `{"role":"user","content":"你好"}` {
+		t.Fatalf("纯文本消息形状变了: %s", raw)
+	}
+	var plain Message
+	if err := json.Unmarshal(raw, &plain); err != nil {
+		t.Fatalf("Unmarshal 纯文本: %v", err)
+	}
+	if plain.Content != "你好" || len(plain.Parts) != 0 {
+		t.Fatalf("纯文本回读异常: %+v", plain)
+	}
+
+	// 多模态：数组 content → Parts（图片块必须带 URL）
+	multi := []byte(`{"role":"user","content":[{"type":"text","text":"这是什么"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}`)
+	var got Message
+	if err := json.Unmarshal(multi, &got); err != nil {
+		t.Fatalf("Unmarshal 多模态: %v", err)
+	}
+	if got.Content != "" || len(got.Parts) != 2 {
+		t.Fatalf("多模态回读异常: %+v", got)
+	}
+	if got.Parts[0].Text != "这是什么" || got.Parts[1].ImageURL == nil ||
+		got.Parts[1].ImageURL.URL != "data:image/png;base64,AAA" {
+		t.Fatalf("内容块丢失: %+v", got.Parts)
+	}
+	// 再序列化必须还是块数组（不能退化成空字符串 content）
+	back, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("Marshal 回写: %v", err)
+	}
+	if !strings.Contains(string(back), `"image_url"`) {
+		t.Fatalf("回写丢了图片块: %s", back)
+	}
 }

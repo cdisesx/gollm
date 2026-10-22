@@ -66,9 +66,34 @@ type AudioRef struct {
 
 // Message 一条对话消息。Images 非空时按多模态块发送。
 type Message struct {
-	Role   string // system | user | assistant
+	Role   string // system | user | assistant | tool
 	Text   string
 	Images []ImageRef
+
+	// ToolCalls assistant 请求调用的工具。非空时 Text 通常为空。
+	//
+	// ★ 为什么要显式带上它而不是"把调用塞进 Text"：多轮工具循环里，
+	//   历史必须原样回喂（assistant 说"我要调 X" + tool 回"结果是 Y"），
+	//   把调用压成文本会让模型下一轮认不出自己已经调过。
+	ToolCalls []ToolCall
+	// ToolCallID 仅 Role="tool"：本次结果回答的是哪个调用。
+	ToolCallID string
+}
+
+// ToolSpec 工具声明（协议无关）。
+type ToolSpec struct {
+	Name        string
+	Description string
+	// Parameters JSON Schema（type=object + properties + required）；nil = 无参数。
+	Parameters any
+}
+
+// ToolCall 模型请求的一次工具调用。
+type ToolCall struct {
+	ID   string
+	Name string
+	// Arguments JSON 字符串，**未校验**（模型可能产出不合法 JSON）。
+	Arguments string
 }
 
 // TextRequest 文本生成请求。
@@ -79,7 +104,9 @@ type TextRequest struct {
 	JSONMode        bool      // 要求 JSON 输出
 	MaxTokens       int
 	Temperature     *float64
-	DisableThinking bool // 结构化抽取等场景关闭推理，避免思考吃掉预算
+	DisableThinking bool       // 结构化抽取等场景关闭推理，避免思考吃掉预算
+	Tools           []ToolSpec // 工具声明（function calling）
+	ToolChoice      string     // auto | none | required；空 = 不传
 }
 
 // TextResponse 文本生成结果。
@@ -88,6 +115,10 @@ type TextResponse struct {
 	Model   string // 供应商实际返回的模型名（可能带版本后缀）
 	Usage   Usage
 	Elapsed time.Duration
+	// ToolCalls 模型请求执行的工具；非空时 Content 通常为空。
+	ToolCalls []ToolCall
+	// StopReason stop / tool_calls / length / content_filter。
+	StopReason string
 }
 
 // ImageRequest 图像生成请求。

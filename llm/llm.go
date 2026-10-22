@@ -69,6 +69,9 @@ const (
 	RoleSystem    Role = "system"
 	RoleUser      Role = "user"
 	RoleAssistant Role = "assistant"
+	// RoleTool 工具执行结果。OpenAI 协议要求这条消息带 tool_call_id，
+	// 且必须紧跟在发起调用的 assistant 消息之后（顺序错会被拒）。
+	RoleTool Role = "tool"
 )
 
 // Message 一条对话消息。JSON 键名遵循 OpenAI 协议（小写），缺标签会把
@@ -87,6 +90,12 @@ type Message struct {
 	// ★ 为什么图片必须走数组而不是塞进文本：视觉模型只认 image_url 块，
 	// 把 base64 塞进 content 字符串既超限也不会被当作图像看。
 	Parts []ContentPart `json:"-"`
+
+	// ToolCalls assistant 消息请求的工具调用（function calling）。
+	// 非空时 content 通常为空串 —— 「模型决定动手，而不是答话」。
+	ToolCalls []ToolCall `json:"-"`
+	// ToolCallID 仅 role=tool 时使用：本次结果回答的是哪个调用。
+	ToolCallID string `json:"-"`
 }
 
 // ContentPart 多模态内容块。
@@ -119,7 +128,23 @@ func ImageURLPart(url string) ContentPart {
 //
 // ★ 自定义序列化让纯文本消息的线上报文一个字节都不变（仍是 "content":"..."），
 // 已有的请求体键名回归测试因此继续有效。
+//
+// ★ 工具消息单独一个分支：assistant 带 tool_calls 时 content 常为空串，
+// tool 结果必须带 tool_call_id —— 这两者都不是"纯文本消息"，混进 plain
+// 结构会把关键字段静默丢掉，模型下一轮就会重复调用同一个工具。
 func (m Message) MarshalJSON() ([]byte, error) {
+	if len(m.ToolCalls) > 0 || m.ToolCallID != "" {
+		type withTools struct {
+			Role       Role       `json:"role"`
+			Content    string     `json:"content"`
+			ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+			ToolCallID string     `json:"tool_call_id,omitempty"`
+		}
+		return json.Marshal(withTools{
+			Role: m.Role, Content: m.Content,
+			ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID,
+		})
+	}
 	if len(m.Parts) == 0 {
 		type plain struct {
 			Role    Role   `json:"role"`
@@ -132,6 +157,98 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		Content []ContentPart `json:"content"`
 	}
 	return json.Marshal(multi{Role: m.Role, Content: m.Parts})
+}
+
+// UnmarshalJSON 反向解析 content 的三种线上形状（字符串 / 块数组 / null），
+// 同时保留 tool_calls 与 tool_call_id。
+//
+// ★ 为什么必须补它：日记/请求快照都是「原样落盘再原样读出」，多模态消息的
+// content 是块数组；没有这个方法，json.Unmarshal 会因
+// "cannot unmarshal array into Go struct field ... content of type string"
+// **整行失败**。调用方（账本扫描）只能把该行当坏行跳过，表现是
+// 「日志里有这条带图调用，观测页/看板上却查不到」—— 最难查的那种不一致。
+//
+// ★ 工具调用的 assistant 消息 content 为 null/空串：旧实现走 plain 分支能过，
+// 但 tool_calls 会被静默丢掉，账本里那次调用就只剩一句空输出。
+func (m *Message) UnmarshalJSON(b []byte) error {
+	type wire struct {
+		Role       Role            `json:"role"`
+		Content    json.RawMessage `json:"content"`
+		ToolCalls  []ToolCall      `json:"tool_calls"`
+		ToolCallID string          `json:"tool_call_id"`
+	}
+	var w wire
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	m.Role, m.ToolCalls, m.ToolCallID = w.Role, w.ToolCalls, w.ToolCallID
+	m.Content, m.Parts = "", nil
+	if len(w.Content) == 0 || string(w.Content) == "null" {
+		return nil
+	}
+	// 先按纯文本试（覆盖 99% 的记录，零额外开销），失败了再按块数组读。
+	var s string
+	if err := json.Unmarshal(w.Content, &s); err == nil {
+		m.Content = s
+		return nil
+	}
+	var parts []ContentPart
+	if err := json.Unmarshal(w.Content, &parts); err != nil {
+		return err
+	}
+	m.Parts = parts
+	return nil
+}
+
+// ---------- 工具调用（function calling） ----------
+
+// Tool 工具声明。
+type Tool struct {
+	Type     string  `json:"type"` // 固定 "function"
+	Function ToolDef `json:"function"`
+}
+
+// ToolDef 函数定义。Parameters 是 JSON Schema（type=object + properties + required）。
+type ToolDef struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	// Parameters nil = 无参数函数（不传 parameters 比传空对象更兼容）。
+	Parameters any `json:"parameters,omitempty"`
+}
+
+// Func 便捷构造一个工具声明。
+func Func(name, desc string, params any) Tool {
+	return Tool{Type: "function", Function: ToolDef{Name: name, Description: desc, Parameters: params}}
+}
+
+// FunctionCall 模型请求的一次函数调用。
+type FunctionCall struct {
+	Name string `json:"name"`
+	// Arguments 模型给的参数（JSON **字符串**，协议原样）。
+	//
+	// ★ 不要在这里自动解析：模型经常产出不合法 JSON（尾逗号、单引号）。
+	//   解析失败属于"模型犯错"，调用方要把错误回喂给模型重试，
+	//   而不是当网络错误重试整个请求。
+	Arguments string `json:"arguments"`
+}
+
+// ToolCall 一次工具调用请求。
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"` // "function"
+	Function FunctionCall `json:"function"`
+}
+
+// ToolResult 构造一条工具执行结果消息。
+//
+// ★ content 必须是字符串：协议里 tool 消息的 content 不接受块数组。
+func ToolResult(callID, content string) Message {
+	return Message{Role: RoleTool, Content: content, ToolCallID: callID}
+}
+
+// AssistantToolCalls 构造一条"请求调用工具"的 assistant 消息（回填历史用）。
+func AssistantToolCalls(content string, calls []ToolCall) Message {
+	return Message{Role: RoleAssistant, Content: content, ToolCalls: calls}
 }
 
 // Text 便捷构造一条文本消息。
@@ -158,6 +275,12 @@ type Request struct {
 	// nil = 不传（用服务端默认）；false = 关闭思考直接作答（结构化抽取等简单任务，
 	// 避免长输入触发冗长推理导致超时 + 白烧 reasoning token）；true = 显式开启。
 	EnableThinking *bool
+
+	// Tools 工具声明（OpenAI function calling）。非空时模型可能不答话，
+	// 而是返回 ToolCalls 要求宿主先执行动作。
+	Tools []Tool
+	// ToolChoice "auto" / "none" / "required"；空 = 不传（服务端默认 auto）。
+	ToolChoice string
 }
 
 // Response 一次补全结果（纯数据快照）。
@@ -173,6 +296,13 @@ type Response struct {
 	// 方向很重要：宁可把账算贵一点，也不要给一个偏低的数字让人误以为很省。
 	CacheHitTokens int
 	Elapsed        time.Duration
+
+	// ToolCalls 模型请求执行的工具调用；非空时 Content 通常为空。
+	// 调用方必须逐条执行并把结果以 RoleTool 消息回喂，直到模型不再调用工具。
+	ToolCalls []ToolCall
+	// FinishReason 结束原因：stop / tool_calls / length / content_filter。
+	// ★ length 表示输出被 MaxTokens 截断（JSON 会被截半），不是正常结束。
+	FinishReason string
 }
 
 // ============================================================================
@@ -234,6 +364,14 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	if req.EnableThinking != nil {
 		payload["enable_thinking"] = *req.EnableThinking
 	}
+	// ★ tools 只在有声明时发送：部分服务端（老版本 vLLM）看到 tools 字段
+	// 就切到工具模式，空数组也会让普通对话的输出风格变形。
+	if len(req.Tools) > 0 {
+		payload["tools"] = req.Tools
+		if req.ToolChoice != "" {
+			payload["tool_choice"] = req.ToolChoice
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return Response{}, &CallError{Kind: KindServiceFault, Detail: "marshal request: " + err.Error()}
@@ -279,14 +417,19 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	if len(cr.Choices) == 0 {
 		return Response{}, &CallError{Kind: KindEmptyOutput, Detail: "no choices"}
 	}
-	content := strings.TrimSpace(cr.Choices[0].Message.Content)
-	if content == "" {
+	msg := cr.Choices[0].Message
+	content := strings.TrimSpace(msg.Content)
+	toolCalls := msg.ToolCalls
+	// ★ 「content 为空」不再等于「模型没干活」：工具调用轮次正文天然为空。
+	//   只看 content 会把每一次合法的工具调用都判成 empty_output，
+	//   上层按错误处理 → agent 第一次调用就死。
+	if content == "" && len(toolCalls) == 0 {
 		return Response{}, &CallError{Kind: KindEmptyOutput, Detail: "empty content"}
 	}
 	// ★ 剥离 markdown 围栏：模型即使开了 JSONMode，仍可能把 JSON 包在
 	// ```json ... ``` 里（qwen 偶发）。这里统一剥掉，业务层拿到干净 JSON。
 	content = stripFences(content)
-	if content == "" {
+	if content == "" && len(toolCalls) == 0 {
 		return Response{}, &CallError{Kind: KindEmptyOutput, Detail: "empty content after stripping fences"}
 	}
 
@@ -306,6 +449,8 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 		CompletionTokens: cr.Usage.CompletionTokens,
 		CacheHitTokens:   hit,
 		Elapsed:          time.Since(start),
+		ToolCalls:        toolCalls,
+		FinishReason:     cr.Choices[0].FinishReason,
 	}, nil
 }
 
@@ -315,7 +460,10 @@ type chatResponse struct {
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
+			// ToolCalls 工具调用（content 此时通常为 null/空串）。
+			ToolCalls []ToolCall `json:"tool_calls"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
 		PromptTokens     int `json:"prompt_tokens"`
