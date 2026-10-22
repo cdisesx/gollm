@@ -182,9 +182,16 @@ type Record struct {
 
 	// RequestPrompt 图/视频生成时提交的最终提示词（LLM 调用为空，正文在 Messages）。
 	RequestPrompt string `json:"request_prompt,omitempty"`
+	// RequestText 语音合成（Kind=tts）提交的**待合成全文**。
+	//
+	// ★ 与 RequestPrompt 分开而不是复用：提示词回答「要模型做什么」，
+	// 待合成文本回答「要念的到底是什么」。混用一个字段，观测页就会把台词
+	// 标成"提示词"，排查"这句为什么念错/这么久"时先被自己的标签误导一次。
+	// 早期 TTS 记录只有 Chars（按字符计费不需要正文），该字段为空即"未记录"。
+	RequestText string `json:"request_text,omitempty"`
 	// RequestRefs 图/视频生成时附带的参考图路径（本地相对路径，不存 base64）。
 	RequestRefs []string `json:"request_refs,omitempty"`
-	// RequestParams 图/视频生成的参数快照（尺寸/分辨率/时长/audio…）。
+	// RequestParams 图/视频/语音生成时的参数快照（尺寸/分辨率/时长/audio/format/rate…）。
 	RequestParams map[string]any `json:"request_params,omitempty"`
 
 	Messages []Message `json:"messages"`         // 完整输入（含系统提示词 / Few-Shot / 上下文）
@@ -1057,6 +1064,12 @@ const (
 //
 //	不塞待合成全文 —— 台词正文已在项目数据里，账本再存一份只会让
 //	日志体积翻倍，而且两处正文哪天不一致反而更难查。
+//
+// ★ 上面那条是 v1 的判断，v2 起 Text 改为必传（默认仍不落盘以外的地方）：
+//
+//	观测页要回答的问题从"花了多少"扩到"到底念了什么"—— 尤其是同一句台词
+//	在不同音色/语速下重试时，只凭字符数根本分不出两次请求差在哪。
+//	体积代价可接受（一句台词几十字节），而缺失会直接让页面变成一串数字。
 type TTSInput struct {
 	// Model 合成模型（如 cosyvoice-v3.5-plus），用于查字符单价。
 	Model string
@@ -1064,6 +1077,15 @@ type TTSInput struct {
 	Chars int
 	// Voice 音色（系统音色名 / 复刻或设计得到的 voice_id）。
 	Voice string
+	// Text 待合成全文（观测页展示"念的是什么"）。
+	Text string
+	// Instruction 自由指令（自然语言描述语气/情绪）。
+	Instruction string
+	// Params 其余合成参数快照（format / rate / instruction …）。
+	//
+	// ★ 用 map 而不是给每项加字段：不同供应商参数还在变，账本先按"原样留痕"
+	// 存一坨，避免以后每接一家就要改一次 Record 契约。
+	Params map[string]any
 	// Scenario 业务场景（默认 ScenarioTTSSynth）。
 	Scenario string
 	// Session 项目 / 任务标识。
@@ -1113,6 +1135,17 @@ func (r *Recorder) AddTTS(in TTSInput) Record {
 		Status:    status,
 		Error:     truncate(in.Error, 300),
 		ElapsedMs: in.ElapsedMs,
+		// 待合成全文 + 参数：观测页要看"念的是什么、用什么语气念的"。
+		// ★ 只是留痕，不参与计价（计价只认 chars × 字符单价）。
+		RequestText:   in.Text,
+		RequestParams: ttsParams(in),
+	}
+	// OmitDetails 的口径与其他记录一致：只挡"内容"，字符数/金额照记。
+	// ★ 漏掉这一处，配置了"要账不要内容"的部署仍会把台词写进日志。
+	if r.omitDetails {
+		rec.RequestText = ""
+		rec.RequestParams = nil
+		rec.DetailsOmitted = true
 	}
 
 	// ---- 计价：字符数 × 字符单价 ----
@@ -1138,6 +1171,30 @@ func (r *Recorder) AddTTS(in TTSInput) Record {
 		r.sink.Emit(rec)
 	}
 	return rec
+}
+
+// ttsParams 合成参数快照：显式 Params 优先，再补 instruction。
+//
+// ★ 为什么不在调用方拼：instruction 与 Params 是两个来源（结构化字段 / 适配器
+// 透传），分散拼会出现"有的记录带 instruction、有的不带"，而观测页只能
+// 按同一形状渲染。没有参数时返回 nil（JSON 里直接省略，不给空对象噪音）。
+func ttsParams(in TTSInput) map[string]any {
+	var out map[string]any
+	if len(in.Params) > 0 {
+		out = make(map[string]any, len(in.Params)+1)
+		for k, v := range in.Params {
+			out[k] = v
+		}
+	}
+	if strings.TrimSpace(in.Instruction) != "" {
+		if out == nil {
+			out = map[string]any{}
+		}
+		// 结构化字段优先：适配器若已把 instruction 放进 Params，以这里为准，
+		// 避免同一语义两个值（一个截断过、一个没截断）互相打架。
+		out["instruction"] = in.Instruction
+	}
+	return out
 }
 
 // ============================================================================

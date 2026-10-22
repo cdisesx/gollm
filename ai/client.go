@@ -51,6 +51,23 @@ type MediaEntry struct {
 	Status       string // ok | error
 	Error        string
 	ElapsedMs    int64
+
+	// Refs 参考图描述（**不是**图片字节：账本不做图片仓库）。
+	//
+	// ★ 为什么在 ai 这一层就转成"人话"：调用方的参考图可能是 URL、本地路径、
+	// 也可能是内存里的字节；观测页要回答"到底喂了哪几张图"，把字节丢掉、
+	// 把前三者拼成可读描述，是唯一不把日志撑爆又能对得上号的做法。
+	Refs []string
+	// Params 生成参数快照（size / n / duration / resolution …）。
+	// ★ 用 map：不同供应商/模型的参数一直在变，账本按"原样留痕"存，
+	// 免得每接一家都要改一次契约。
+	Params map[string]any
+	// TaskType 视频任务类型：text2video / image2video / first_last_frame / reference。
+	TaskType string
+	// ProviderTaskID 供应商任务 ID（异步视频任务排查/对账的锚点）。
+	ProviderTaskID string
+	// Resolution 视频分辨率档位（480P/720P/1080P）。
+	Resolution string
 }
 
 // SpeechEntry 一次语音合成的记账入参（按字符计费）。
@@ -63,6 +80,16 @@ type SpeechEntry struct {
 	Status    string
 	Error     string
 	ElapsedMs int64
+
+	// Text 待合成全文：观测页要看"念的到底是什么"。
+	// ★ 体积可接受（一句台词几十字节），但缺失会让页面回到"只有字符数"。
+	Text string
+	// Instruction 自然语言语气指令（优先于固定情绪枚举）。
+	Instruction string
+	// Format 输出容器格式（mp3 / wav / pcm / opus）。
+	Format string
+	// Rate 语速（0 = 未指定）。
+	Rate float64
 }
 
 // ModelInfo 供 CLI/文档展示的模型摘要（不含密钥）。
@@ -251,6 +278,8 @@ func (r *recordingImage) Generate(ctx context.Context, req ImageRequest) (ImageR
 		Prompt:       req.Prompt,
 		Status:       "ok",
 		ElapsedMs:    time.Since(start).Milliseconds(),
+		Refs:         imageRefDescs(req.Refs),
+		Params:       imageParams(req),
 	}
 	if err != nil {
 		entry.Status = "error"
@@ -260,6 +289,64 @@ func (r *recordingImage) Generate(ctx context.Context, req ImageRequest) (ImageR
 	}
 	r.rec.RecordMedia(entry)
 	return resp, err
+}
+
+// imageRefDescs 参考图 → 可读描述（绝不写字节）。
+//
+// ★ 三种形态都要能看出来：直链（供应商自己取）、本地路径（宿主读的）、
+// 内联字节（宿主读成 []byte 直接发）。只记"有 3 张参考图"没法排查
+// "为什么生成的图和参考图不像" —— 得知道喂的是哪几张。
+func imageRefDescs(refs []ImageRef) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		switch {
+		// Label 优先：宿主读成本地字节时只留得下它（URL/Path 都是空的）。
+		// ★ 只回纯路径，不拼尺寸：观测页要靠这个路径去取缩略图，
+		//   拼上"（32KB）"之类后缀就再也当不了路径用了。
+		case r.Label != "":
+			out = append(out, r.Label)
+		case r.URL != "":
+			out = append(out, truncateURL(r.URL))
+		case r.Path != "":
+			out = append(out, r.Path)
+		case len(r.Data) > 0:
+			mime := r.MIME
+			if mime == "" {
+				mime = "image/unknown"
+			}
+			out = append(out, fmt.Sprintf("inline:%s %dKB", mime, len(r.Data)/1024))
+		default:
+			out = append(out, "（空参考图）")
+		}
+	}
+	return out
+}
+
+// imageParams 图像生成参数快照（空值不入库，避免一堆无意义的 ""）。
+func imageParams(req ImageRequest) map[string]any {
+	p := map[string]any{}
+	if strings.TrimSpace(req.Size) != "" {
+		p["size"] = req.Size
+	}
+	if req.N > 0 {
+		p["n"] = req.N
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	return p
+}
+
+// truncateURL 直链过长时截断（data URI 可能有几百 KB，日志/页面都吃不下）。
+func truncateURL(u string) string {
+	const max = 200
+	if len(u) <= max {
+		return u
+	}
+	return u[:max] + fmt.Sprintf("…（共 %dKB）", len(u)/1024)
 }
 
 type recordingSpeech struct {
@@ -274,13 +361,17 @@ func (r *recordingSpeech) Synth(ctx context.Context, req SpeechRequest) (SpeechR
 	resp, err := r.inner.Synth(ctx, req)
 	meta := CallMetaFrom(ctx)
 	entry := SpeechEntry{
-		Model:     r.key,
-		Voice:     req.Voice,
-		Scenario:  meta.Scenario,
-		Session:   meta.Session,
-		Chars:     utf8.RuneCountInString(req.Text),
-		Status:    "ok",
-		ElapsedMs: time.Since(start).Milliseconds(),
+		Model:       r.key,
+		Voice:       req.Voice,
+		Scenario:    meta.Scenario,
+		Session:     meta.Session,
+		Chars:       utf8.RuneCountInString(req.Text),
+		Status:      "ok",
+		ElapsedMs:   time.Since(start).Milliseconds(),
+		Text:        req.Text,
+		Instruction: req.Instruction,
+		Format:      req.Format,
+		Rate:        req.Rate,
 	}
 	if err != nil {
 		entry.Status = "error"

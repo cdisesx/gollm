@@ -54,6 +54,12 @@ type ImageRef struct {
 	Path string
 	Data []byte
 	MIME string
+	// Label 人类可读来源（本地路径 / 文件名），**仅供记账**，不参与协议序列化。
+	//
+	// ★ 为什么需要它：宿主常把本地图读成 Data 直接发（省一次上传），
+	//	这时 URL/Path 都是空的，账本只能记成"inline:image/png 32KB"——
+	//	观测页便答不出"到底喂了哪几张图"，而这正是排查"生成得不像"的第一问。
+	Label string
 }
 
 // AudioRef 一段参考音频（音色复刻用）。语义同 ImageRef。

@@ -139,6 +139,13 @@ func (j journalRecorder) RecordMedia(e ai.MediaEntry) {
 		Error:        e.Error,
 		ElapsedMs:    e.ElapsedMs,
 		Prompt:       e.Prompt,
+		// ★ 以下四项是"观测页看什么"的全部来源，漏映射等于记了一条空壳账：
+		// 金额对了、内容没了，排查时还是只能干瞪眼。
+		Refs:           e.Refs,
+		Params:         e.Params,
+		TaskType:       e.TaskType,
+		ProviderTaskID: e.ProviderTaskID,
+		Resolution:     e.Resolution,
 	})
 }
 
@@ -148,15 +155,36 @@ func (j journalRecorder) RecordSpeech(e ai.SpeechEntry) {
 		status = llmjournal.StatusServiceFault
 	}
 	j.rec.AddTTS(llmjournal.TTSInput{
-		Model:     e.Model,
-		Chars:     e.Chars,
-		Voice:     e.Voice,
-		Scenario:  e.Scenario,
-		Session:   e.Session,
-		Status:    status,
-		Error:     e.Error,
-		ElapsedMs: e.ElapsedMs,
+		Model:       e.Model,
+		Chars:       e.Chars,
+		Voice:       e.Voice,
+		Scenario:    e.Scenario,
+		Session:     e.Session,
+		Status:      status,
+		Error:       e.Error,
+		ElapsedMs:   e.ElapsedMs,
+		Text:        e.Text,
+		Instruction: e.Instruction,
+		Params:      speechParams(e),
 	})
+}
+
+// speechParams 合成参数快照：只放**显式给过**的项。
+//
+// ★ 空值不入库：format 为空表示"用供应商默认 mp3"，写成 format:"" 会让
+// 观测页显示一个不存在的显式选择，反而误导排查。
+func speechParams(e ai.SpeechEntry) map[string]any {
+	p := map[string]any{}
+	if e.Format != "" {
+		p["format"] = e.Format
+	}
+	if e.Rate > 0 {
+		p["rate"] = e.Rate
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	return p
 }
 
 func timeoutOf(p ai.Provider) time.Duration {

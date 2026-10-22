@@ -86,7 +86,15 @@ func TestAikitEndToEnd(t *testing.T) {
 		t.Fatalf("Image: %v", err)
 	}
 	imgCtx := ai.WithCallMeta(context.Background(), ai.CallMeta{Scenario: "film.image", Session: "wk_1", BizID: "sht_7"})
-	ir, err := img.Generate(imgCtx, ai.ImageRequest{Prompt: "女侠"})
+	ir, err := img.Generate(imgCtx, ai.ImageRequest{
+		Prompt: "女侠", Size: "1024*1024", N: 1,
+		Refs: []ai.ImageRef{
+			{URL: "https://cdn.example/ref.png"},
+			// 宿主把本地图读成字节（Label 保留来源路径）—— 账本要记这个路径，
+			// 否则观测页只能说"内联了 32KB"，说不出是哪张图。
+			{Data: []byte("PNGDATA"), MIME: "image/png", Label: "assets/a/c1.png"},
+		},
+	})
 	if err != nil {
 		t.Fatalf("Generate image: %v", err)
 	}
@@ -100,7 +108,10 @@ func TestAikitEndToEnd(t *testing.T) {
 		t.Fatalf("Speech: %v", err)
 	}
 	speechCtx := ai.WithCallMeta(context.Background(), ai.CallMeta{Scenario: "dub.synth", Session: "wk_1"})
-	sr, err := sp.Synth(speechCtx, ai.SpeechRequest{Text: "你好，世界", Voice: "v1"})
+	sr, err := sp.Synth(speechCtx, ai.SpeechRequest{
+		Text: "你好，世界", Voice: "v1",
+		Instruction: "温柔一点", Format: "wav", Rate: 0.9,
+	})
 	if err != nil || sr.AudioURL == "" {
 		t.Fatalf("Synth: %+v %v", sr, err)
 	}
@@ -120,9 +131,26 @@ func TestAikitEndToEnd(t *testing.T) {
 	if !ok || image.Units != 1 || image.CostYuan != 0.1 || image.BizID != "sht_7" {
 		t.Fatalf("图像账本不符: %+v", image)
 	}
+	// 观测页要看"喂了哪几张图、用什么尺寸"：参考图与参数必须穿过适配层
+	if len(image.RequestRefs) != 2 ||
+		image.RequestRefs[0] != "https://cdn.example/ref.png" ||
+		image.RequestRefs[1] != "assets/a/c1.png" {
+		t.Fatalf("图像参考图未记账: %+v", image.RequestRefs)
+	}
+	if image.RequestParams["size"] != "1024*1024" || image.RequestParams["n"] != 1 {
+		t.Fatalf("图像参数未记账: %+v", image.RequestParams)
+	}
 	tts, ok := byKind[llmjournal.KindTTS]
 	if !ok || tts.Chars != 5 || tts.Voice != "v1" || tts.Scenario != "dub.synth" {
 		t.Fatalf("语音账本不符: %+v", tts)
+	}
+	// 待合成全文 + 语气/格式/语速：缺了就只能看到"5 个字符"
+	if tts.RequestText != "你好，世界" {
+		t.Fatalf("TTS 文本未记账: %q", tts.RequestText)
+	}
+	if tts.RequestParams["instruction"] != "温柔一点" ||
+		tts.RequestParams["format"] != "wav" || tts.RequestParams["rate"] != 0.9 {
+		t.Fatalf("TTS 参数未记账: %+v", tts.RequestParams)
 	}
 }
 
