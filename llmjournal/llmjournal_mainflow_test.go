@@ -1041,6 +1041,124 @@ func TestMainFlow_Overview(t *testing.T) {
 	}
 }
 
+// TestMainFlow_DailyTrend 逐日趋势：一次扫描按自然日分桶 + 日期升序 + 区间裁剪。
+func TestMainFlow_DailyTrend(t *testing.T) {
+	dir := t.TempDir()
+	// 三天数据，其中 10-21 两条（验证同日累加）
+	withPrompt := func(r Record, p string) Record {
+		r.Prompt = p
+		return r
+	}
+	seedRecords(t, dir, []Record{
+		withPrompt(mkRec("2026-10-19", 9, ScenarioTimedubExtract, "stub-model", 1000, 0), "pA"),
+		withPrompt(mkRec("2026-10-20", 9, ScenarioTimedubMix, "stub-model", 500, 0), "pA"),
+		withPrompt(mkRec("2026-10-21", 9, ScenarioDirecting, "omni-model", 1000, 0), "pB"),
+		withPrompt(mkRec("2026-10-21", 10, ScenarioDirecting, "omni-model", 1000, 0), "pB"),
+	})
+
+	rec := NewRecorder(Config{Enabled: true, Dir: dir, Prices: testPrices()})
+	t.Cleanup(rec.Close)
+
+	from := time.Date(2026, 10, 19, 0, 0, 0, 0, time.Local)
+	to := time.Date(2026, 10, 21, 0, 0, 0, 0, time.Local)
+	days, truncated, err := rec.Daily(from, to)
+	if err != nil {
+		t.Fatalf("逐日聚合失败: %v", err)
+	}
+	if truncated {
+		t.Fatalf("数据量很小，不该触顶")
+	}
+	if len(days) != 3 {
+		t.Fatalf("应 3 天，实际 %d: %+v", len(days), days)
+	}
+	// 日期必须升序（趋势图的横轴）
+	if days[0].Key != "2026-10-19" || days[2].Key != "2026-10-21" {
+		t.Fatalf("应日期升序: %+v", days)
+	}
+	// 10-19：1000 tok × 2 / 1000 = 2.0；10-21 两条：2.0 × 2 = 4.0
+	//（mkRec 按 2/4 元每千 token 记账，与模型名无关，故不能按 omni 的 10 元算）
+	if diff := days[0].CostYuan - 2.0; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("10-19 成本应为 2.0，实际 %v", days[0].CostYuan)
+	}
+	if diff := days[2].CostYuan - 4.0; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("10-21 成本应为 4.0，实际 %v", days[2].CostYuan)
+	}
+	if days[2].Calls != 2 {
+		t.Fatalf("10-21 应 2 次调用，实际 %d", days[2].Calls)
+	}
+
+	// 区间裁剪：只取 10-20 ~ 10-21，19 号不得出现
+	days2, _, err := rec.Daily(
+		time.Date(2026, 10, 20, 0, 0, 0, 0, time.Local),
+		time.Date(2026, 10, 21, 0, 0, 0, 0, time.Local),
+	)
+	if err != nil {
+		t.Fatalf("逐日聚合失败: %v", err)
+	}
+	if len(days2) != 2 || days2[0].Key != "2026-10-20" {
+		t.Fatalf("区间裁剪异常: %+v", days2)
+	}
+
+	// 空目录：返回空切片而不是报错
+	emptyRec := NewRecorder(Config{Enabled: true, Dir: filepath.Join(t.TempDir(), "nope"), Prices: testPrices()})
+	t.Cleanup(emptyRec.Close)
+	empty, _, err := emptyRec.Daily(from, to)
+	if err != nil {
+		t.Fatalf("空目录不该报错: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("空目录应为空: %+v", empty)
+	}
+}
+
+// TestMainFlow_OverviewByPrompt 提示词版本分布：只统计带指纹的，且按成本降序。
+func TestMainFlow_OverviewByPrompt(t *testing.T) {
+	dir := t.TempDir()
+	withPrompt := func(r Record, p string) Record {
+		r.Prompt = p
+		return r
+	}
+	seedRecords(t, dir, []Record{
+		withPrompt(mkRec("2026-10-22", 9, ScenarioDirecting, "stub-model", 1000, 0), "fp-aaa"),
+		withPrompt(mkRec("2026-10-22", 10, ScenarioDirecting, "stub-model", 100, 0), "fp-bbb"),
+		mkRec("2026-10-22", 11, ScenarioDirecting, "stub-model", 1000, 0), // 无指纹
+	})
+
+	rec := NewRecorder(Config{Enabled: true, Dir: dir, Prices: testPrices()})
+	t.Cleanup(rec.Close)
+	now := time.Date(2026, 10, 22, 15, 0, 0, 0, time.Local)
+
+	ov, err := rec.Overview(now, "today")
+	if err != nil {
+		t.Fatalf("总览失败: %v", err)
+	}
+	if ov.Range.Calls != 3 {
+		t.Fatalf("今日应 3 次调用，实际 %d", ov.Range.Calls)
+	}
+	if len(ov.ByPrompt) != 2 {
+		t.Fatalf("应 2 个提示词桶（无指纹的不计入），实际 %+v", ov.ByPrompt)
+	}
+	// 降序：fp-aaa（1000 tok）在 fp-bbb（100 tok）前面
+	if ov.ByPrompt[0].Key != "fp-aaa" || ov.ByPrompt[0].CostYuan != 2.0 {
+		t.Fatalf("提示词桶异常: %+v", ov.ByPrompt)
+	}
+
+	// 列表摘要也要带上指纹（否则点进去只能看到「场景=directing」）
+	res, err := rec.List(Filter{From: now, To: now})
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	found := false
+	for _, it := range res.Items {
+		if it.Prompt == "fp-aaa" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("列表摘要缺 prompt 字段: %+v", res.Items)
+	}
+}
+
 // TestMainFlow_ExportCSV 导出：BOM + 表头 + 行数 + 筛选生效（PRD FR-7）。
 func TestMainFlow_ExportCSV(t *testing.T) {
 	dir := t.TempDir()
@@ -1861,5 +1979,164 @@ func TestOmitDetails(t *testing.T) {
 	}
 	if llmRec.TotalTokens == 0 || llmRec.CostYuan <= 0 {
 		t.Errorf("计量/成本被误伤: tokens=%d cost=%v", llmRec.TotalTokens, llmRec.CostYuan)
+	}
+}
+
+// TestObservationDetails 观测页所需「人类可读内容」必须真的落在账上。
+//
+//	三件事：TTS 的待合成文本与参数、媒体记录的参考图/参数、列表摘要与图片数。
+//	这些字段的用途不是计价，而是回答「这一次到底发了什么」—— 缺了它们，
+//	观测页就退化成「时间 + 模型 + 金额」的账单，排障等于重新猜一遍。
+func TestObservationDetails(t *testing.T) {
+	dir := t.TempDir()
+	rec := NewRecorder(Config{Enabled: true, Dir: dir, Prices: testPrices()})
+	t.Cleanup(rec.Close)
+	rec.now = func() time.Time { return time.Date(2026, 10, 21, 20, 0, 0, 0, time.Local) }
+
+	tts := rec.AddTTS(TTSInput{
+		Model: "cosyvoice-v3.5-plus", Voice: "longxiaochun", Chars: 12,
+		Text: "雨夜城门，一盏灯笼。", Instruction: "压低声音，念得慢一点",
+		Params: map[string]any{"format": "wav", "rate": 0.9},
+	})
+	if tts.RequestText != "雨夜城门，一盏灯笼。" {
+		t.Fatalf("TTS 待合成文本未记录: %q", tts.RequestText)
+	}
+	if tts.RequestParams["instruction"] != "压低声音，念得慢一点" ||
+		tts.RequestParams["format"] != "wav" || tts.RequestParams["rate"] != 0.9 {
+		t.Fatalf("TTS 参数未记录: %+v", tts.RequestParams)
+	}
+
+	media := rec.AddMedia(MediaInput{
+		Kind: KindVideo, Model: "wan3.0-video", Units: 5, Unit: "秒",
+		PricePerUnit: 0.3, CostYuan: 1.5, TaskType: "image2video",
+		Resolution: "720P", Prompt: "推镜，雨夜城门",
+		Refs:   []string{"assets/a/c1.png", "inline:image/png 32KB"},
+		Params: map[string]any{"duration": 5},
+	})
+	if media.RequestPrompt == "" || len(media.RequestRefs) != 2 || media.RequestParams["duration"] != 5 {
+		t.Fatalf("媒体请求内容未记录: %+v", media)
+	}
+	if media.TaskType != "image2video" || media.Resolution != "720P" {
+		t.Fatalf("视频任务信息未记录: %+v", media)
+	}
+
+	// 列表摘要：TTS 取待合成文本、图/视频取提示词；参考图计入图片数。
+	if !rec.FlushForTest(2 * time.Second) {
+		t.Fatal("记录应落盘")
+	}
+	res, err := rec.List(Filter{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var sawTTS, sawVideo bool
+	for _, it := range res.Items {
+		switch it.Kind {
+		case KindTTS:
+			sawTTS = true
+			if !strings.Contains(it.Preview, "雨夜城门") {
+				t.Errorf("TTS 摘要 = %q", it.Preview)
+			}
+		case KindVideo:
+			sawVideo = true
+			if it.Preview != "推镜，雨夜城门" {
+				t.Errorf("视频摘要 = %q", it.Preview)
+			}
+			if it.Images != 2 {
+				t.Errorf("参考图数量 = %d，期望 2", it.Images)
+			}
+		}
+	}
+	if !sawTTS || !sawVideo {
+		t.Fatalf("列表缺记录: %+v", res.Items)
+	}
+}
+
+// TestObservationLLMPreview 列表摘要取**最后一条**用户输入，并把多模态图片计数。
+//
+//	★ 取第一条会把 few-shot 示例里那句重复的开场白显示几十遍；
+//	  而带图调用如果连"带了几张图"都看不出来，观测页就等于没记。
+func TestObservationLLMPreview(t *testing.T) {
+	dir := t.TempDir()
+	rec := NewRecorder(Config{Enabled: true, Dir: dir, Prices: testPrices()})
+	t.Cleanup(rec.Close)
+
+	j := mustWrap(t, rec, "stub-vl", &stubCompleter{resp: llm.Response{
+		Content: "图里是一把剑", Model: "stub-vl", PromptTokens: 50, CompletionTokens: 8,
+	}})
+	if _, err := j.Complete(context.Background(), llm.Request{Messages: []llm.Message{
+		llm.Text(llm.RoleSystem, "你是审片助手"),
+		llm.Text(llm.RoleUser, "示例问题：这张图怎么样"),
+		llm.Text(llm.RoleAssistant, "示例回答：很好"),
+		{Role: llm.RoleUser, Parts: []llm.ContentPart{
+			llm.ImageURLPart("data:image/png;base64,iVBORw0KGgo="),
+			llm.TextPart("用一句话描述这把剑"),
+		}},
+	}}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	rec.FlushForTest(2 * time.Second)
+
+	res, err := rec.List(Filter{Page: 1, PageSize: 5})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("列表 = %d 条，期望 1", len(res.Items))
+	}
+	it := res.Items[0]
+	if it.Preview != "用一句话描述这把剑" {
+		t.Errorf("摘要应取最后一条用户输入，实际 %q", it.Preview)
+	}
+	if it.Images != 1 {
+		t.Errorf("图片数 = %d，期望 1", it.Images)
+	}
+
+	// Find 必须能把带图记录原样读回（含图片块）—— 否则详情页看不到原图。
+	got, ok := rec.Find(it.CallID, it.TS)
+	if !ok {
+		t.Fatal("Find 未命中")
+	}
+	if len(got.Messages) != 4 || len(got.Messages[3].Parts) != 2 {
+		t.Fatalf("多模态消息未原样读回: %+v", got.Messages)
+	}
+	if got.Messages[3].Parts[0].ImageURL == nil ||
+		got.Messages[3].Parts[0].ImageURL.URL == "" {
+		t.Fatalf("图片块丢失: %+v", got.Messages[3].Parts[0])
+	}
+}
+
+// TestFilterByKind 按类型筛选：llm 必须把"无 kind 字段的历史记录"也算进来。
+//
+//	★ 直接比字符串会让"只看 LLM"漏掉全部旧日志，而且不报错 ——
+//	  用户只会觉得"这个月怎么少了一半调用"。
+func TestFilterByKind(t *testing.T) {
+	dir := t.TempDir()
+	d1 := time.Now().Format("2006-01-02")
+	seedRecords(t, dir, []Record{
+		{TS: d1 + "T09:00:00.000+08:00", CallID: 1, Scenario: "intent_route", ModelReq: "m", Status: StatusOK},
+		{TS: d1 + "T09:01:00.000+08:00", CallID: 2, Kind: KindLLM, Scenario: "intent_route", ModelReq: "m", Status: StatusOK},
+		{TS: d1 + "T09:02:00.000+08:00", CallID: 3, Kind: KindTTS, Scenario: ScenarioTTSSynth, ModelReq: "m", Status: StatusOK, Chars: 10},
+		{TS: d1 + "T09:03:00.000+08:00", CallID: 4, Kind: KindVideo, Scenario: ScenarioVideoGen, ModelReq: "m", Status: StatusOK, Units: 5, Unit: "秒"},
+	})
+	rec := NewRecorder(Config{Enabled: true, Dir: dir, Prices: testPrices()})
+	t.Cleanup(rec.Close)
+
+	res, err := rec.List(Filter{Kind: KindLLM, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if res.Total != 2 {
+		t.Fatalf("LLM 应含「无 kind 的历史记录」共 2 条，实际 %d", res.Total)
+	}
+	for _, it := range res.Items {
+		if it.Kind != KindLLM {
+			t.Fatalf("筛出的记录类型不对: %+v", it)
+		}
+	}
+	if tts, _ := rec.List(Filter{Kind: KindTTS}); tts.Total != 1 {
+		t.Fatalf("TTS 应 1 条，实际 %d", tts.Total)
+	}
+	if vid, _ := rec.List(Filter{Kind: KindVideo}); vid.Total != 1 {
+		t.Fatalf("视频应 1 条，实际 %d", vid.Total)
 	}
 }

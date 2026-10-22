@@ -68,6 +68,11 @@ type Filter struct {
 	Scenario string
 	Model    string
 	Status   string
+	// Kind 记录类型：llm / tts / image / video（空 = 不限）。
+	//
+	// ★ 匹配走 kindOf：历史记录没有 kind 字段，它的语义就是 llm。
+	//	直接比字符串会让"只看 LLM"漏掉全部旧日志 —— 而这种漏是静默的。
+	Kind string
 	// Page 从 1 开始；PageSize ≤ 0 用 DefaultPageSize，> MaxPageSize 截到上限。
 	Page     int
 	PageSize int
@@ -103,6 +108,9 @@ type RecordSummary struct {
 	CallID   uint64 `json:"call_id"`
 	Attempt  int    `json:"attempt"`
 	Scenario string `json:"scenario"`
+	// Prompt 提示词版本指纹（空 = 未使用受管提示词）。
+	// ★ 看板要回答「哪一版提示词烧钱」，列表不带上它就只能靠猜。
+	Prompt string `json:"prompt,omitempty"`
 	// Kind 记录类型：llm / tts（历史记录无该字段，一律按 llm）
 	Kind    string `json:"kind,omitempty"`
 	Session string `json:"session,omitempty"`
@@ -128,6 +136,17 @@ type RecordSummary struct {
 	CostYuan   float64 `json:"cost_yuan"`
 	CostSource string  `json:"cost_source"`
 	ElapsedMs  int64   `json:"elapsed_ms"`
+
+	// Preview 人类可读摘要（≤120 字）：LLM 取最后一条用户输入，
+	// 图/视频取提交的提示词，TTS 取待合成文本。
+	//
+	// ★ 列表**不**回全文（一页 20 条能推几百 KB），但只给"场景 + 模型 + 金额"，
+	// 观测页的"扫一眼最近到底发了什么"就等于没有 —— 摘要正是这一页的主要用途。
+	Preview string `json:"preview,omitempty"`
+	// Images 本次请求里带的图片数量（多模态消息的 image_url 块 + 媒体参考图）。
+	// ★ 单独给数量而不是把图塞进摘要：列表只需要提示"这条带图"，
+	//	真看原图是点开详情（Find 读落盘记录，含完整 data URI）。
+	Images int `json:"images,omitempty"`
 }
 
 // ListResult 分页列表结果。
@@ -175,6 +194,10 @@ type Overview struct {
 
 	ByScenario []Bucket `json:"by_scenario"`
 	ByModel    []Bucket `json:"by_model"`
+	// ByPrompt 按提示词版本指纹聚合（不含未使用受管提示词的调用）。
+	// ★ 场景回答「哪个功能花钱」，提示词版本回答「哪一版提示词花钱」——
+	//	后者是改提示词时唯一能拿到的成本反馈。
+	ByPrompt []Bucket `json:"by_prompt"`
 
 	// Truncated 扫描触顶（区间内记录过多，聚合只覆盖最近 maxScanLines 条）。
 	Truncated bool `json:"truncated"`
@@ -193,6 +216,16 @@ const dateLayout = "2006-01-02"
 func dayStart(t time.Time) time.Time {
 	y, m, d := t.Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+}
+
+// endOfDay 当天最后一刻（本地时区）。
+//
+// ★ 筛选用它而不是 dayStart：To 的语义是「含这一整天」（文档与调用方都这么理解），
+// 用 dayStart 做上界会把 To 当天 00:00 之后的记录全部排除 ——
+// 表现为「选今天却一条都没有」，而且不报错。
+func endOfDay(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 23, 59, 59, int(time.Second)-1, t.Location())
 }
 
 // weekStart 本周一零点（ISO 周，周一为首日）。
@@ -413,6 +446,7 @@ func (r *Recorder) summaryOf(rec Record, at time.Time) RecordSummary {
 		CallID:               rec.CallID,
 		Attempt:              rec.Attempt,
 		Scenario:             rec.Scenario,
+		Prompt:               rec.Prompt,
 		Kind:                 kindOf(rec),
 		Session:              rec.Session,
 		Chars:                rec.Chars,
@@ -433,7 +467,68 @@ func (r *Recorder) summaryOf(rec Record, at time.Time) RecordSummary {
 		CostYuan:             effCost,
 		CostSource:           effSource,
 		ElapsedMs:            rec.ElapsedMs,
+		Preview:              previewOf(rec),
+		Images:               imageCountOf(rec),
 	}
+}
+
+// previewOf 列表摘要（见 RecordSummary.Preview）。
+func previewOf(rec Record) string {
+	switch {
+	case rec.RequestText != "":
+		return firstRunes(rec.RequestText, previewRunes)
+	case rec.RequestPrompt != "":
+		return firstRunes(rec.RequestPrompt, previewRunes)
+	}
+	// LLM：取**最后一条**用户消息 —— 多轮里最后一条才是"这次到底问什么"，
+	// 取第一条会把所有 few-shot 示例的同一句话重复显示几十遍。
+	for i := len(rec.Messages) - 1; i >= 0; i-- {
+		m := rec.Messages[i]
+		if m.Role != "user" {
+			continue
+		}
+		if strings.TrimSpace(m.Content) != "" {
+			return firstRunes(m.Content, previewRunes)
+		}
+		var parts []string
+		for _, p := range m.Parts {
+			if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
+				parts = append(parts, p.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return firstRunes(strings.Join(parts, " "), previewRunes)
+		}
+	}
+	return ""
+}
+
+// imageCountOf 请求里的图片数量（多模态消息 + 媒体参考图）。
+func imageCountOf(rec Record) int {
+	n := len(rec.RequestRefs)
+	for _, m := range rec.Messages {
+		for _, p := range m.Parts {
+			if p.Type == "image_url" {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// previewRunes 摘要长度上限。120 字够看清"这条在干什么"，又不至于把
+// 一页 20 行的列表撑成文章。
+const previewRunes = 120
+
+// firstRunes 截断到 n 个字符（按 rune，中文不会切出半个字）。
+func firstRunes(s string, n int) string {
+	// 摘要是一行文本：换行压成空格，否则列表行高会被提示词里的排版撑爆。
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 // match 记录是否满足筛选条件。
@@ -441,7 +536,7 @@ func (f Filter) match(rec Record, d time.Time) bool {
 	if !f.From.IsZero() && d.Before(dayStart(f.From)) {
 		return false
 	}
-	if !f.To.IsZero() && d.After(dayStart(f.To)) {
+	if !f.To.IsZero() && d.After(endOfDay(f.To)) {
 		return false
 	}
 	if f.Scenario != "" && rec.Scenario != f.Scenario {
@@ -451,6 +546,9 @@ func (f Filter) match(rec Record, d time.Time) bool {
 		return false
 	}
 	if f.Status != "" && rec.Status != f.Status {
+		return false
+	}
+	if f.Kind != "" && kindOf(rec) != f.Kind {
 		return false
 	}
 	return true
@@ -563,6 +661,7 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 	files := r.listLogFiles(scanFrom, today)
 	byScen := map[string]*Period{}
 	byModel := map[string]*Period{}
+	byPrompt := map[string]*Period{}
 
 	addPeriod := func(p *Period, rec Record, at time.Time) {
 		p.Calls++
@@ -611,6 +710,9 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 				}
 				incBucket(byScen, rec.Scenario, rec, d, r)
 				incBucket(byModel, model, rec, d, r)
+				if rec.Prompt != "" {
+					incBucket(byPrompt, rec.Prompt, rec, d, r)
+				}
 			}
 		})
 		ov.Scanned += lines
@@ -629,6 +731,7 @@ func (r *Recorder) Overview(now time.Time, rangeKey string) (Overview, error) {
 	}
 	ov.ByScenario = sortBuckets(byScen)
 	ov.ByModel = sortBuckets(byModel)
+	ov.ByPrompt = sortBuckets(byPrompt)
 	return ov, nil
 }
 
@@ -675,6 +778,62 @@ func sortBuckets(m map[string]*Period) []Bucket {
 		}
 		return out[i].Key < out[j].Key
 	})
+	return out
+}
+
+// ============================================================================
+// 功能二之二：逐日趋势（折线/柱状图的数据源）
+// ============================================================================
+
+// Daily 按自然日聚合成本（趋势图用），日期升序。
+//
+// ★ 为什么单独开一个方法，而不是让调用方按天循环调 Overview：
+//
+//	Overview 的「今日 / 本周 / 本月」是三个固定窗口，表达不了「最近 14 天走势」；
+//	而用 Overview 逐天取「今日」，每次都要从月初重扫一遍文件 ——
+//	14 天 × 31 个文件 = 434 次读盘，天数越多越像自罚。
+//	这里只扫一遍区间内的文件，按记录自身的日期分桶。
+//
+// from 零值 = 不限下界（配合 Overview rangeKey=all）。truncated 语义与 Overview 一致。
+func (r *Recorder) Daily(from, to time.Time) (buckets []Bucket, truncated bool, err error) {
+	byDay := map[string]*Period{}
+	files := r.listLogFiles(from, to)
+	for _, path := range files {
+		_, _, serr := scanFile(path, 0, func(rec Record) {
+			d, ok := dateOf(rec.TS)
+			if !ok {
+				return
+			}
+			day := dayStart(d)
+			if !from.IsZero() && day.Before(dayStart(from)) {
+				return
+			}
+			if !to.IsZero() && day.After(dayStart(to)) {
+				return
+			}
+			incBucket(byDay, day.Format(dateLayout), rec, d, r)
+		})
+		if serr != nil && serr != errScanLimit {
+			return nil, truncated, fmt.Errorf("llmjournal: 读日记 %s 失败: %w", filepath.Base(path), serr)
+		}
+		if serr == errScanLimit {
+			truncated = true
+			break
+		}
+	}
+	return sortBucketsAsc(byDay), truncated, nil
+}
+
+// sortBucketsAsc map → 切片，按键（日期）升序。
+//
+// ★ 趋势图必须按时间排：sortBuckets 按金额降序，直接拿来画图会把
+// 时间轴画成锯齿，看起来像业务量剧烈波动。
+func sortBucketsAsc(m map[string]*Period) []Bucket {
+	out := make([]Bucket, 0, len(m))
+	for k, v := range m {
+		out = append(out, Bucket{Key: k, Period: *v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
 }
 
