@@ -134,6 +134,15 @@ type ImageRequest struct {
 	Refs   []ImageRef // 参考图（支持多图参考的模型才用得上）
 	Size   string     // 如 "1024*1024"；空 = 供应商默认
 	N      int        // 生成张数；0 = 1
+	// Options 供应商 parameters 下的附加键（seed / thinking_mode / watermark /
+	// enable_sequential / color_palette…），原样合并进请求体。
+	//
+	// ★ 为什么要这个口子：各图像模型的参数集差异很大（万相有 thinking_mode/seed，
+	//   千问没有；组图模式只有万相有）。每加一个参数就改一次 ImageRequest 字段，
+	//   会让这个结构变成「所有厂商参数的并集」——谁都不敢删，谁也不敢改名。
+	//   这里只保留跨厂商真正通用的四个（size/n/refs/prompt），其余走 Options。
+	// ★ 合并优先级：模型注册表 params < Size/N 字段 < Options，后者覆盖前者。
+	Options map[string]any
 }
 
 // ImageItem 一张生成结果。URL 与 Data 二选一（多数供应商返回 URL）。
