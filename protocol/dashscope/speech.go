@@ -50,6 +50,13 @@ func (s *speechAdapter) Synth(ctx context.Context, req ai.SpeechRequest) (ai.Spe
 	if req.Rate > 0 {
 		input["rate"] = req.Rate
 	}
+	// ★ 音高参数名是 pitch，取值 [0.5, 2.0]，1 = 原声。
+	//   同样是探针实测：pitch 被接受且真的改变基频（同参重跑 md5 不同），
+	//   而 emotion / enable_ssml / language_hints 在 v3.5-plus 上被静默忽略
+	//   （输出与不传时 md5 完全相同），所以不要往这里加那几个。
+	if req.Pitch > 0 {
+		input["pitch"] = req.Pitch
+	}
 
 	payload := map[string]any{"model": s.model.Model, "input": input}
 	var resp struct {

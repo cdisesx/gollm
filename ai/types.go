@@ -168,7 +168,18 @@ type SpeechRequest struct {
 	Text        string
 	Format      string  // mp3 | wav | pcm | opus；空 = mp3
 	Rate        float64 // 语速 [0.5, 2.0]；0 = 不传
-	Instruction string  // 自由指令（自然语言描述语气），优先于固定情绪枚举
+	// Pitch 音高倍率（1 = 原声，>1 更尖，<1 更低）；0 = 不传。
+	//
+	// ★ 与 Rate 是两件事：Rate 改「念得多快」，Pitch 改「声音多高」。
+	//   真机验证（cosyvoice-v3.5-plus）：pitch 只移基频、共振峰基本不动，
+	//   所以是「同一个人换调门」，不是变声器；但它会连带改变音素时长，
+	//   调用方若依赖音频时长（如时间轴对齐）必须重新测量。
+	//
+	// ★ 实测对「单字语气词」并不友好：少女声纹的「哼！」默认 pitch 情绪是
+	//   angry，压到 0.85 变 surprised、抬到 1.05 变 happy。别指望它修正
+	//   语气词的情绪，只用于角色基调与长句色彩。
+	Pitch       float64
+	Instruction string // 自由指令（自然语言描述语气），优先于固定情绪枚举
 }
 
 // SpeechResponse 语音合成结果。多数供应商返回 24h 有效的下载 URL。
