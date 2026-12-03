@@ -24,7 +24,17 @@ func (s *speechAdapter) Synth(ctx context.Context, req ai.SpeechRequest) (ai.Spe
 	if strings.TrimSpace(req.Text) == "" {
 		return ai.SpeechResponse{}, &ai.Error{Kind: ai.KindBadContract, Model: s.model.Model, Detail: "text 为空"}
 	}
-	input := map[string]any{"text": req.Text}
+	// 提示词字段名由注册表声明：音频生成类模型（如 qwen-audio-3.1-tts-next）
+	// 只认 text_prompt，发 text 会被判「text_prompt must not be empty」；
+	// 而 TTS 类（cosyvoice）只认 text。不写死是因为这属于模型契约差异，
+	// 不是供应商差异——同一个端点下挂了两种字段约定的模型。
+	promptField := "text"
+	if s.model.Params != nil {
+		if v, ok := s.model.Params["prompt_field"]; ok && strings.TrimSpace(v) != "" {
+			promptField = v
+		}
+	}
+	input := map[string]any{promptField: req.Text}
 	// 音色：请求优先，其次用注册表里的默认值（params.voice）。
 	//
 	// ★ 为什么必须允许默认值：cosyvoice 对「模型 + 音色」这一对是强校验的，

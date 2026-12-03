@@ -82,6 +82,29 @@ func (c *Client) postJSONH(ctx context.Context, path string, payload, out any, h
 	return nil
 }
 
+// getJSON 发一次 GET 并解析（任务轮询用）。
+func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return &ai.Error{Kind: ai.KindServiceFault, Detail: err.Error()}
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return &ai.Error{Kind: ai.KindServiceFault, Detail: truncate(err.Error(), 300)}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode >= 400 {
+		return httpError(resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return &ai.Error{Kind: ai.KindBadContract, Detail: "响应非 JSON: " + truncate(err.Error(), 200)}
+	}
+	return nil
+}
+
 // httpError 把 HTTP 状态与供应商错误体映射为统一错误。
 func httpError(status int, raw []byte) error {
 	var eb struct {
@@ -95,6 +118,9 @@ func httpError(status int, raw []byte) error {
 		kind = ai.KindBadContract
 	case 401, 403:
 		kind = ai.KindAuth
+	case 404:
+		// 同 openai 协议：模型/任务不存在属于配置问题，不能归为可重试的服务故障。
+		kind = ai.KindModelNotFound
 	case 429:
 		kind = ai.KindRateLimited
 	}

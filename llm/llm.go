@@ -11,6 +11,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -135,10 +136,11 @@ func ImageURLPart(url string) ContentPart {
 func (m Message) MarshalJSON() ([]byte, error) {
 	if len(m.ToolCalls) > 0 || m.ToolCallID != "" {
 		type withTools struct {
-			Role       Role       `json:"role"`
-			Content    string     `json:"content"`
-			ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-			ToolCallID string     `json:"tool_call_id,omitempty"`
+			Role             Role       `json:"role"`
+			Content          string     `json:"content"`
+			ReasoningContent string     `json:"reasoning_content"`
+			ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+			ToolCallID       string     `json:"tool_call_id,omitempty"`
 		}
 		return json.Marshal(withTools{
 			Role: m.Role, Content: m.Content,
@@ -259,6 +261,13 @@ func Text(role Role, content string) Message {
 // Request 一次补全请求。
 type Request struct {
 	Messages []Message
+	// Model 请求级模型名覆盖；空 = 用客户端装配时指定的默认模型。
+	//
+	// ★ 为什么要这个字段：同一个接入点下常有多个模型（百炼的 qwen-max/plus/flash，
+	// 方舟的多个推理接入点 ep-xxx）。若模型名只能在装配时固定，那么「运营在后台
+	// 把计费项切到另一个模型」就必须重建整个客户端——既慢又容易漏。
+	// 请求级覆盖让「换模型」变成一次参数传递。
+	Model string
 	// JSONMode 要求模型输出 JSON（response_format=json_object）。
 	// 不支持该参数的服务端会忽略，调用方仍须靠解析校验兜底。
 	JSONMode bool
@@ -285,7 +294,15 @@ type Request struct {
 
 // Response 一次补全结果（纯数据快照）。
 type Response struct {
-	Content          string
+	Content string
+	// ReasoningContent 推理模型的思考过程（DeepSeek 的 reasoning_content、qwen 的 reasoning）。
+	//
+	// ★ 为什么要单独留一个字段而不是拼进 Content：
+	//   思考过程不是答案。把它当正文返回给业务方，会让「JSON 输出」类场景直接解析失败；
+	//   但完全丢弃又会导致「content 为空 = 模型没干活」的误判 —— 推理模型在
+	//   max_tokens 较小时会把预算全花在思考上，content 确实是空的。
+	//   正确做法：两者都拿回来，由上层决定怎么用（计费按 completion_tokens 已含思考）。
+	ReasoningContent string
 	Model            string
 	PromptTokens     int
 	CompletionTokens int
@@ -319,6 +336,51 @@ type Completer interface {
 // HTTP 实现
 // ============================================================================
 
+// buildPayload 构造 chat/completions 请求体（同步与流式共用，避免两套字段）。
+func (c *Client) buildPayload(req Request) map[string]any {
+	model := c.cfg.Model
+	if strings.TrimSpace(req.Model) != "" {
+		model = req.Model
+	}
+	payload := map[string]any{
+		"model":    model,
+		"messages": req.Messages,
+	}
+	if req.JSONMode {
+		payload["response_format"] = map[string]string{"type": "json_object"}
+	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
+	}
+	if req.Temperature != nil {
+		payload["temperature"] = *req.Temperature
+	}
+	if req.DisableThinking {
+		payload["thinking"] = map[string]string{"type": "disabled"}
+	}
+	if req.EnableThinking != nil {
+		payload["enable_thinking"] = *req.EnableThinking
+	}
+	// ★ tools 只在有声明时发送：部分服务端（老版本 vLLM）看到 tools 字段
+	// 就切到工具模式，空数组也会让普通对话的输出风格变形。
+	if len(req.Tools) > 0 {
+		payload["tools"] = req.Tools
+		if req.ToolChoice != "" {
+			payload["tool_choice"] = req.ToolChoice
+		}
+	}
+	return payload
+}
+
+// Streamer 流式补全（可选能力）。生产实现为 *Client。
+//
+// ★ 与 Completer 分开而不是合并：
+// 不是所有 OpenAI 兼容实现都支持 stream（自建 vLLM、部分代理），
+// 合并会让「只想同步调用」的调用方被迫实现一个用不到的方法。
+type Streamer interface {
+	Stream(ctx context.Context, req Request, emit func(delta string) error) (Response, error)
+}
+
 // Client 生产实现。单次调用不含重试；重试策略归调用方（按 ErrorKind 决策）。
 type Client struct {
 	cfg  Config
@@ -345,33 +407,7 @@ func NewClient(cfg Config) *Client {
 func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
 
-	payload := map[string]any{
-		"model":    c.cfg.Model,
-		"messages": req.Messages,
-	}
-	if req.JSONMode {
-		payload["response_format"] = map[string]string{"type": "json_object"}
-	}
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
-	}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-	if req.DisableThinking {
-		payload["thinking"] = map[string]string{"type": "disabled"}
-	}
-	if req.EnableThinking != nil {
-		payload["enable_thinking"] = *req.EnableThinking
-	}
-	// ★ tools 只在有声明时发送：部分服务端（老版本 vLLM）看到 tools 字段
-	// 就切到工具模式，空数组也会让普通对话的输出风格变形。
-	if len(req.Tools) > 0 {
-		payload["tools"] = req.Tools
-		if req.ToolChoice != "" {
-			payload["tool_choice"] = req.ToolChoice
-		}
-	}
+	payload := c.buildPayload(req)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return Response{}, &CallError{Kind: KindServiceFault, Detail: "marshal request: " + err.Error()}
@@ -423,13 +459,17 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	// ★ 「content 为空」不再等于「模型没干活」：工具调用轮次正文天然为空。
 	//   只看 content 会把每一次合法的工具调用都判成 empty_output，
 	//   上层按错误处理 → agent 第一次调用就死。
-	if content == "" && len(toolCalls) == 0 {
+	reasoning := strings.TrimSpace(msg.ReasoningContent)
+	// ★ 推理模型（deepseek-reasoner / qwen-thinking）在 max_tokens 偏小时会把预算
+	//   全花在思考上，content 为空但 reasoning 非空 —— 这是**正常返回**，不是空输出。
+	//   判空的正确口径是「正文和思考都没内容」。
+	if content == "" && reasoning == "" && len(toolCalls) == 0 {
 		return Response{}, &CallError{Kind: KindEmptyOutput, Detail: "empty content"}
 	}
 	// ★ 剥离 markdown 围栏：模型即使开了 JSONMode，仍可能把 JSON 包在
 	// ```json ... ``` 里（qwen 偶发）。这里统一剥掉，业务层拿到干净 JSON。
 	content = stripFences(content)
-	if content == "" && len(toolCalls) == 0 {
+	if content == "" && reasoning == "" && len(toolCalls) == 0 {
 		return Response{}, &CallError{Kind: KindEmptyOutput, Detail: "empty content after stripping fences"}
 	}
 
@@ -444,6 +484,7 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 
 	return Response{
 		Content:          content,
+		ReasoningContent: reasoning,
 		Model:            cr.Model,
 		PromptTokens:     cr.Usage.PromptTokens,
 		CompletionTokens: cr.Usage.CompletionTokens,
@@ -454,12 +495,133 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 	}, nil
 }
 
+// Stream 流式补全：逐块调用 emit，最后返回聚合结果（含 token 用量）。
+//
+// ★ 为什么不用 bufio.Scanner 的默认 64KB 限制：单块 JSON 可能很大（长工具调用参数），
+// 一旦超限 Scanner 会静默停下，表现为「流到一半没有下文」，很难查。
+func (c *Client) Stream(ctx context.Context, req Request, emit func(delta string) error) (Response, error) {
+	start := time.Now()
+
+	payload := c.buildPayload(req)
+	payload["stream"] = true
+	// 让服务端在最后一块带上 usage：否则流式拿不到 token 数，只能按字数估算，
+	// 结算会与账单对不上。
+	payload["stream_options"] = map[string]any{"include_usage": true}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return Response{}, &CallError{Kind: KindServiceFault, Detail: "marshal request: " + err.Error()}
+	}
+
+	url := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return Response{}, &CallError{Kind: KindServiceFault, Detail: "new request: " + err.Error()}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	if c.cfg.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return Response{}, &CallError{Kind: KindServiceFault, Detail: truncate(err.Error(), 300)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		kind := KindServiceFault
+		if resp.StatusCode == 400 || resp.StatusCode == 422 {
+			kind = KindBadContract
+		}
+		return Response{}, &CallError{
+			Kind: kind, HTTPStatus: resp.StatusCode,
+			Detail: fmt.Sprintf("http %d: %s", resp.StatusCode, truncate(string(raw), 300)),
+		}
+	}
+
+	var sb strings.Builder
+	var model string
+	var promptTokens, completionTokens int
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			// 单个坏块不中断整条流：宁可少一段，也不要让用户已经看到的内容作废
+			continue
+		}
+		if chunk.Model != "" {
+			model = chunk.Model
+		}
+		if chunk.Usage != nil {
+			promptTokens = chunk.Usage.PromptTokens
+			completionTokens = chunk.Usage.CompletionTokens
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		delta := chunk.Choices[0].Delta.Content
+		if delta == "" {
+			continue
+		}
+		sb.WriteString(delta)
+		if err := emit(delta); err != nil {
+			return Response{}, err
+		}
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
+		return Response{}, &CallError{Kind: KindServiceFault, Detail: "read stream: " + truncate(err.Error(), 200)}
+	}
+
+	content := strings.TrimSpace(sb.String())
+	if content == "" {
+		return Response{}, &CallError{Kind: KindEmptyOutput, Detail: "empty stream content"}
+	}
+	if model == "" {
+		model = c.cfg.Model
+	}
+	return Response{
+		Content:          content,
+		Model:            model,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		Elapsed:          time.Since(start),
+		FinishReason:     "stop",
+	}, nil
+}
+
 // chatResponse OpenAI 兼容响应结构（只取需要的字段）。
 type chatResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
+			// ReasoningContent 推理模型的思考过程（DeepSeek: reasoning_content）。
+			// 与 Content 分开解析：思考不是答案，但"content 空 + reasoning 有"是正常返回。
+			ReasoningContent string `json:"reasoning_content"`
 			// ToolCalls 工具调用（content 此时通常为 null/空串）。
 			ToolCalls []ToolCall `json:"tool_calls"`
 		} `json:"message"`

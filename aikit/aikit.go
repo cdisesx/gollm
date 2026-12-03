@@ -14,6 +14,7 @@ import (
 	"github.com/cdisesx/gollm/ai"
 	"github.com/cdisesx/gollm/llm"
 	"github.com/cdisesx/gollm/llmjournal"
+	ark "github.com/cdisesx/gollm/protocol/ark"
 	dashscope "github.com/cdisesx/gollm/protocol/dashscope"
 	openaip "github.com/cdisesx/gollm/protocol/openai"
 )
@@ -35,6 +36,7 @@ func New(cfg *ai.Config, opts Options) (*ai.Client, error) {
 		ai.WithKeys(opts.Keys),
 		ai.WithFactory("openai", openAIFactory(opts.Recorder)),
 		ai.WithFactory("dashscope", dashscopeFactory()),
+		ai.WithFactory("ark", arkFactory()),
 	}
 	if opts.Recorder != nil {
 		options = append(options, ai.WithRecorder(journalRecorder{rec: opts.Recorder}))
@@ -63,7 +65,7 @@ func openAIFactory(rec *llmjournal.Recorder) ai.Factory {
 	}
 }
 
-// dashscopeFactory 百炼原生协议：图像 + 语音。
+// dashscopeFactory 百炼原生协议：图像 + 视频 + 语音。
 //
 // ★ 文本**不在这里实现**：原生协议的端点（/api/v1/services/...）不做 chat，
 // 而是另有一套 OpenAI 兼容端点（/compatible-mode/v1）。同一家厂商两个 provider
@@ -76,6 +78,8 @@ func dashscopeFactory() ai.Factory {
 			switch ai.Capability(cap) {
 			case ai.CapImage:
 				b.Image = dashscope.NewImage(c, m)
+			case ai.CapVideo:
+				b.Video = dashscope.NewVideo(c, m)
 			case ai.CapSpeech:
 				b.Speech = dashscope.NewSpeech(c, m)
 				// 复刻要先把手上的音频换成供应商能取的 URL，所以语音能力
@@ -88,6 +92,33 @@ func dashscopeFactory() ai.Factory {
 					"aikit: %s 声明了 text 能力，但 dashscope 原生协议不实现 chat；"+
 						"请为它单独配一个 protocol=openai 的 provider，base_url 用 %s/compatible-mode/v1",
 					m.Model, strings.TrimRight(p.BaseURL, "/"))
+			}
+		}
+		return b, nil
+	}
+}
+
+// arkFactory 火山方舟原生协议：图像 + 视频（文本仍走 openai 协议）。
+//
+// ★ 与 dashscope 的分工完全对称：一家厂商两种协议，各管各的能力面。
+// 这样「加一家厂商」只需加一个 provider 配置 + 这里的 factory，计费链路一行不改。
+func arkFactory() ai.Factory {
+	return func(p ai.Provider, m ai.Model, apiKey string) (ai.Bundle, error) {
+		c := ark.New(p.BaseURL, apiKey, timeoutOf(p))
+		b := ai.Bundle{}
+		for _, cap := range m.Capabilities {
+			switch ai.Capability(cap) {
+			case ai.CapImage:
+				b.Image = ark.NewImage(c, m)
+			case ai.CapVideo:
+				b.Video = ark.NewVideo(c, m)
+			case ai.CapText:
+				return ai.Bundle{}, fmt.Errorf(
+					"aikit: %s 声明了 text 能力，但 ark 原生协议不实现 chat；"+
+						"请为它单独配一个 protocol=openai 的 provider，base_url 用 %s/api/v3",
+					m.Model, strings.TrimSuffix(strings.TrimRight(p.BaseURL, "/"), "/api/v3"))
+			case ai.CapSpeech:
+				return ai.Bundle{}, fmt.Errorf("aikit: ark 协议暂未实现 speech（模型 %s）", m.Model)
 			}
 		}
 		return b, nil

@@ -153,3 +153,40 @@ func TestMessageRoundTrip(t *testing.T) {
 		t.Fatalf("回写丢了图片块: %s", back)
 	}
 }
+
+// TestModelOverride 请求级模型覆盖：Model 非空时请求体用它的值。
+//
+// 这条能力是多厂商/多模型切换的地基：运营在后台改「这个计费项用哪个模型」，
+// 若请求体仍固定发装配时的模型名，后台配置就是假的——改了不生效且不报错。
+func TestModelOverride(t *testing.T) {
+	var gotModel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{BaseURL: srv.URL, APIKey: "k", Model: "default-model", Timeout: Duration(5 * time.Second)})
+
+	// ① 不传 Model → 用装配默认
+	if _, err := c.Complete(context.Background(), Request{Messages: []Message{Text(RoleUser, "hi")}}); err != nil {
+		t.Fatalf("调用失败: %v", err)
+	}
+	if gotModel != "default-model" {
+		t.Fatalf("未覆盖时应使用默认模型，实际 %q", gotModel)
+	}
+
+	// ② 传 Model → 覆盖
+	if _, err := c.Complete(context.Background(), Request{
+		Model:    "ep-20250101-xxxxx",
+		Messages: []Message{Text(RoleUser, "hi")},
+	}); err != nil {
+		t.Fatalf("调用失败: %v", err)
+	}
+	if gotModel != "ep-20250101-xxxxx" {
+		t.Fatalf("请求级 Model 未生效，实际 %q", gotModel)
+	}
+}

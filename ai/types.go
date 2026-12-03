@@ -161,13 +161,89 @@ type ImageResponse struct {
 	Usage Usage
 }
 
+// VideoFrameType 参考帧在图生视频里的角色。
+//
+// ★ 为什么要分角色而不是一个 []ImageRef：
+//
+//	百炼 video-synthesis 的 input.media[] 里每张图都带 type，
+//	且 first_frame / last_frame 与 reference_image **互斥**（同请求不能混用）。
+//	只有一个扁平 Refs 时，适配器无法区分「这只是首帧」还是「这是第 2 张参考图」，
+//	只能取第一张塞 img_url——首尾帧与多参考图就永远做不了。
+type VideoFrameType string
+
+const (
+	// FrameFirst 首帧：视频从这张图开始。
+	FrameFirst VideoFrameType = "first_frame"
+	// FrameLast 尾帧：视频到这张图结束（必须与首帧同时给）。
+	FrameLast VideoFrameType = "last_frame"
+	// FrameReference 参考图：锁形象/场景，不要求出现在特定时刻。
+	FrameReference VideoFrameType = "reference_image"
+)
+
+// VideoFrame 一张带角色的参考帧。
+type VideoFrame struct {
+	Type  VideoFrameType
+	Image ImageRef
+}
+
+// VideoRequest 视频生成请求（文生视频 / 图生视频）。
+//
+// ★ 为什么视频不能复用 ImageRequest：
+// 视频是**异步**的（提交拿任务号，几分钟后轮询取结果），且计费单位是秒、
+// 关键参数是分辨率与时长。塞进 ImageRequest 会让「同步/异步」这个根本差异
+// 变成调用方要自己判断 if，而这正是最容易写错的地方。
+type VideoRequest struct {
+	Model  string
+	Prompt string
+	Refs   []ImageRef // 兼容用法：单张图生视频（适配器取第一张当首帧）
+	// Frames 带角色的参考帧（首帧/尾帧/参考图）。非空时优先于 Refs。
+	//
+	// ★ 向后兼容：老调用方只填 Refs，仍走 img_url（wan2.x 图生视频口径）；
+	//   填了 Frames 才走 input.media[]（wan3.0 口径，这也是首尾帧/多参考图
+	//   唯一能表达的方式）。
+	Frames     []VideoFrame
+	Resolution string // 480P/720P/1080P；空 = 模型默认
+	Duration   int    // 秒；0 = 模型默认
+	// Options 供应商 parameters 下的附加键（ratio / seed / prompt_extend / watermark…）。
+	//
+	// ★ ratio 必须走这里而不是做成字段：各模型支持的比例集合不同
+	//   （9:16/16:9/1:1/4:3/3:4/21:9/adaptive），写死字段会让「新增一个比例」
+	//   变成改库。
+	Options map[string]any
+}
+
+// VideoTask 异步任务句柄。
+type VideoTask struct {
+	ProviderTaskID string
+	Model          string
+	Status         string // 供应商原始状态（便于排查）
+}
+
+// VideoStatus 统一后的任务状态。
+type VideoStatus string
+
+const (
+	VideoRunning   VideoStatus = "RUNNING"
+	VideoSucceeded VideoStatus = "SUCCEEDED"
+	VideoFailed    VideoStatus = "FAILED"
+)
+
+// VideoPoll 轮询结果。Seconds 是供应商回报的实际时长，用于按秒结算。
+type VideoPoll struct {
+	Status   VideoStatus
+	Progress int
+	URL      string
+	Seconds  float64
+	Error    string
+}
+
 // SpeechRequest 语音合成请求。
 type SpeechRequest struct {
-	Model       string
-	Voice       string // 供应商音色 ID（来自 Design/Clone 或系统预置）
-	Text        string
-	Format      string  // mp3 | wav | pcm | opus；空 = mp3
-	Rate        float64 // 语速 [0.5, 2.0]；0 = 不传
+	Model  string
+	Voice  string // 供应商音色 ID（来自 Design/Clone 或系统预置）
+	Text   string
+	Format string  // mp3 | wav | pcm | opus；空 = mp3
+	Rate   float64 // 语速 [0.5, 2.0]；0 = 不传
 	// Pitch 音高倍率（1 = 原声，>1 更尖，<1 更低）；0 = 不传。
 	//
 	// ★ 与 Rate 是两件事：Rate 改「念得多快」，Pitch 改「声音多高」。
@@ -234,6 +310,20 @@ type VoiceRef struct {
 // Text 文本生成能力。
 type Text interface {
 	Generate(ctx context.Context, req TextRequest) (TextResponse, error)
+}
+
+// TextStreamer 文本流式能力（可选）。
+//
+// ★ 单独定义而不是塞进 Text：不是所有协议/自建服务都支持 SSE，
+// 合并会逼着每个适配器写一个返回「不支持」的 Stream 方法。
+type TextStreamer interface {
+	Stream(ctx context.Context, req TextRequest, emit func(delta string) error) (TextResponse, error)
+}
+
+// Video 视频生成能力（异步：提交 → 轮询）。
+type Video interface {
+	Submit(ctx context.Context, req VideoRequest) (VideoTask, error)
+	Poll(ctx context.Context, providerTaskID string) (VideoPoll, error)
 }
 
 // Image 图像生成能力。

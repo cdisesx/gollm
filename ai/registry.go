@@ -36,6 +36,21 @@ type Provider struct {
 	APIKeyEnv string   `json:"api_key_env"` // 环境变量名（推荐）
 	APIKey    string   `json:"api_key"`     // 显式密钥（仅测试/临时；生产用 env）
 	Timeout   Duration `json:"timeout"`
+	// Vendor 归属厂商（dashscope / volcengine …），用于宿主按厂商取密钥、记账与对账。
+	//
+	// ★ 为什么要单独一个字段而不是复用 Protocol：
+	// 同一厂商的不同能力走不同协议（百炼的文本走 openai、图像走 dashscope 原生），
+	// 而**厂商是计费与密钥的归属单位**。protocol 是"怎么说话"，vendor 是"钱付给谁"。
+	// 空值表示厂商名等于 provider key（向后兼容既有配置）。
+	Vendor string `json:"vendor"`
+}
+
+// VendorOf 返回该接入点归属的厂商（未显式声明时回落 provider key）。
+func (p Provider) VendorOf(providerKey string) string {
+	if v := strings.TrimSpace(p.Vendor); v != "" {
+		return v
+	}
+	return providerKey
 }
 
 // Model 一个可用模型。**能力按模型声明**，不按厂商声明：
@@ -139,6 +154,20 @@ func (c *Config) Resolve(model string, cap Capability) (Model, Provider, string,
 		}
 	}
 	m, ok := c.Models[key]
+	if !ok && key != "" {
+		// 回落：业务计费项编码（如 llm.text-chat）不必与厂商模型同名。
+		// 计费项是**业务概念**（改了模型不该改计费项，否则历史单价口径断裂），
+		// 模型名是**厂商概念**（版本升级就得换）。两者强行同名会把后台可配置的
+		// 计费项钉死在代码里：运营新建一个计费项，调用必然报"未登记的模型"。
+		//
+		// 所以未登记时按能力回落到 aliases 里的默认模型，并用返回的 key 告知
+		// 实际使用的模型（调用方据此记日志/展示）。没有默认别名才报错。
+		if fb := c.defaultKey(cap); fb != "" {
+			if fm, ok2 := c.Models[fb]; ok2 && c.Supports(fm, cap) {
+				key, m, ok = fb, fm, true
+			}
+		}
+	}
 	if !ok {
 		return Model{}, Provider{}, "", &Error{
 			Kind:   KindCapabilityMismatch,
@@ -158,6 +187,21 @@ func (c *Config) Resolve(model string, cap Capability) (Model, Provider, string,
 		return Model{}, Provider{}, "", fmt.Errorf("ai: 模型 %q 的 provider %q 未定义", key, m.Provider)
 	}
 	return m, p, key, nil
+}
+
+// defaultKey 某能力的默认模型 key（把别名解引用到真实模型 key）。
+func (c *Config) defaultKey(cap Capability) string {
+	if c.Aliases == nil {
+		return ""
+	}
+	k := c.Aliases[string(cap)]
+	if k == "" {
+		return ""
+	}
+	if target, ok := c.Aliases[k]; ok {
+		return target
+	}
+	return k
 }
 
 // Supports 判断模型是否声明了某能力。

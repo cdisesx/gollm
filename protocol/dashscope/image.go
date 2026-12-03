@@ -49,8 +49,13 @@ func (im *imageAdapter) Generate(ctx context.Context, req ai.ImageRequest) (ai.I
 	}
 	content = append(content, map[string]string{"text": req.Prompt})
 
+	// 模型名：请求级覆盖 > registry 声明（后台可切模型/规格）
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		modelName = im.model.Model
+	}
 	payload := map[string]any{
-		"model": im.model.Model,
+		"model": modelName,
 		"input": map[string]any{
 			"messages": []map[string]any{{"role": "user", "content": content}},
 		},
@@ -115,11 +120,12 @@ func (im *imageAdapter) Generate(ctx context.Context, req ai.ImageRequest) (ai.I
 // parameters 组装请求参数。
 //
 // ★ 合并顺序：模型注册表 params → 通用字段（size/n）→ 调用方 Options。
-//   早先版本把 prompt_extend / watermark 写死在代码里，换模型就是踩雷：
-//   万相 2.7 的参数表里根本没有 prompt_extend，多塞一个未声明字段
-//   可能被判非法参数；而千问图像要靠它做提示词扩写，去掉又会让出图效果退化。
-//   所以「带哪些参数」属于模型注册表的职责（providers.json 的 params），
-//   代码只负责合并与类型转换，不再替任何厂商做主。
+//
+//	早先版本把 prompt_extend / watermark 写死在代码里，换模型就是踩雷：
+//	万相 2.7 的参数表里根本没有 prompt_extend，多塞一个未声明字段
+//	可能被判非法参数；而千问图像要靠它做提示词扩写，去掉又会让出图效果退化。
+//	所以「带哪些参数」属于模型注册表的职责（providers.json 的 params），
+//	代码只负责合并与类型转换，不再替任何厂商做主。
 func (im *imageAdapter) parameters(size string, n int, opts map[string]any) map[string]any {
 	out := make(map[string]any, len(im.model.Params)+len(opts)+2)
 	for k, v := range im.model.Params {

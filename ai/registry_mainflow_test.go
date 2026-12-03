@@ -53,9 +53,19 @@ func TestRegistryResolve(t *testing.T) {
 		t.Fatalf("错误分类不符: %v", err)
 	}
 
-	// 未登记模型
-	if _, _, _, err := c.Resolve("model.nope", ai.CapText); err == nil {
-		t.Fatal("未登记模型应报错")
+	// 未登记模型：按能力回落到 aliases 的默认模型（业务计费项与厂商模型解耦）
+	m2, _, key2, err := c.Resolve("model.nope", ai.CapText)
+	if err != nil {
+		t.Fatalf("未登记模型应回落到默认文本模型，实际报错: %v", err)
+	}
+	if key2 != "text.fast" || m2.Model != "deepseek-chat" {
+		t.Fatalf("回落目标不符: key=%s model=%s", key2, m2.Model)
+	}
+
+	// 没有该能力默认别名时，未登记模型必须报错（不能瞎猜）
+	// 该配置里 video 没有 aliases 默认项，正好用来验证「无法回落就报错」
+	if _, _, _, err := c.Resolve("model.nope", ai.CapVideo); err == nil {
+		t.Fatal("无默认别名时未登记模型应报错")
 	}
 }
 

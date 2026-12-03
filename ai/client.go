@@ -13,6 +13,7 @@ import (
 type Bundle struct {
 	Text   Text
 	Image  Image
+	Video  Video
 	Speech Speech
 	// Upload 可选：把字节上传到供应商临时存储换一个可读 URL。
 	// 只有需要「供应商来取文件」的能力（如音色复刻）才实现它。
@@ -193,6 +194,31 @@ func (c *Client) Image(model string) (Image, error) {
 		return b.Image, nil
 	}
 	return &recordingImage{inner: b.Image, rec: c.rec, model: m, key: key}, nil
+}
+
+// Video 取视频能力实现（异步：Submit → Poll）。
+func (c *Client) Video(model string) (Video, error) {
+	b, _, _, err := c.bundle(model, CapVideo)
+	if err != nil {
+		return nil, err
+	}
+	if b.Video == nil {
+		return nil, Unsupported("", model, "协议适配器未实现 Video")
+	}
+	return b.Video, nil
+}
+
+// TextStreamer 取流式文本能力（适配器未实现时返回 Unsupported，调用方回退到 Generate）。
+func (c *Client) TextStreamer(model string) (TextStreamer, error) {
+	b, _, _, err := c.bundle(model, CapText)
+	if err != nil {
+		return nil, err
+	}
+	ts, ok := b.Text.(TextStreamer)
+	if !ok {
+		return nil, Unsupported("", model, "协议适配器未实现流式输出")
+	}
+	return ts, nil
 }
 
 // Speech 取语音能力实现（Synth 自动挂记账装饰器）。

@@ -15,6 +15,7 @@ const (
 	KindEmptyOutput        ErrorKind = "empty_output"        // 返回空内容，不重试
 	KindRateLimited        ErrorKind = "rate_limited"        // 429，可退避重试
 	KindAuth               ErrorKind = "auth"                // 401/403，不可重试
+	KindModelNotFound      ErrorKind = "model_not_found"     // 404，模型名/版本不存在，重试无效
 	KindUnsupported        ErrorKind = "unsupported"         // 该模型不支持此能力/参数
 	KindCapabilityMismatch ErrorKind = "capability_mismatch" // 注册表声明不支持，未发请求
 )

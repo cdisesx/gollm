@@ -25,7 +25,41 @@ type textAdapter struct {
 }
 
 func (a *textAdapter) Generate(ctx context.Context, req ai.TextRequest) (ai.TextResponse, error) {
+	lreq, err := a.buildRequest(req)
+	if err != nil {
+		return ai.TextResponse{}, err
+	}
+	resp, err := a.completer.Complete(ctx, lreq)
+	if err != nil {
+		return ai.TextResponse{}, mapError(a.model, err)
+	}
+	return toTextResponse(resp, a.model), nil
+}
+
+// Stream 流式输出：底层实现支持 SSE 时逐块回调；否则返回 Unsupported 让调用方回退。
+//
+// ★ 为什么回退而不是报错：流式是「体验优化」，不是功能前提。
+// 底层不支持时同步返回整段，用户仍能拿到结果，只是首字慢一点。
+func (a *textAdapter) Stream(ctx context.Context, req ai.TextRequest, emit func(delta string) error) (ai.TextResponse, error) {
+	s, ok := a.completer.(llm.Streamer)
+	if !ok {
+		return ai.TextResponse{}, ai.Unsupported("", a.model, "底层客户端不支持流式输出")
+	}
+	lreq, err := a.buildRequest(req)
+	if err != nil {
+		return ai.TextResponse{}, err
+	}
+	resp, err := s.Stream(ctx, lreq, emit)
+	if err != nil {
+		return ai.TextResponse{}, mapError(a.model, err)
+	}
+	return toTextResponse(resp, a.model), nil
+}
+
+// buildRequest ai 请求 → llm 请求（同步与流式共用）。
+func (a *textAdapter) buildRequest(req ai.TextRequest) (llm.Request, error) {
 	lreq := llm.Request{
+		Model:           req.Model,
 		JSONMode:        req.JSONMode,
 		MaxTokens:       req.MaxTokens,
 		Temperature:     req.Temperature,
@@ -41,21 +75,21 @@ func (a *textAdapter) Generate(ctx context.Context, req ai.TextRequest) (ai.Text
 	for _, m := range req.Messages {
 		msg, err := toLLMMessage(m)
 		if err != nil {
-			return ai.TextResponse{}, err
+			return llm.Request{}, err
 		}
 		lreq.Messages = append(lreq.Messages, msg)
 	}
 	for _, t := range req.Tools {
 		lreq.Tools = append(lreq.Tools, llm.Func(t.Name, t.Description, t.Parameters))
 	}
+	return lreq, nil
+}
 
-	resp, err := a.completer.Complete(ctx, lreq)
-	if err != nil {
-		return ai.TextResponse{}, mapError(a.model, err)
-	}
+// toTextResponse llm.Response → ai.TextResponse。
+func toTextResponse(resp llm.Response, model string) ai.TextResponse {
 	return ai.TextResponse{
 		Content: resp.Content,
-		Model:   firstNonEmpty(resp.Model, a.model),
+		Model:   firstNonEmpty(resp.Model, model),
 		Usage: ai.Usage{
 			Unit:             "token",
 			PromptTokens:     resp.PromptTokens,
@@ -65,7 +99,7 @@ func (a *textAdapter) Generate(ctx context.Context, req ai.TextRequest) (ai.Text
 		Elapsed:    resp.Elapsed,
 		ToolCalls:  toAIToolCalls(resp.ToolCalls),
 		StopReason: resp.FinishReason,
-	}, nil
+	}
 }
 
 // toAIToolCalls llm.ToolCall → ai.ToolCall（参数原样是 JSON 字符串）。
@@ -152,6 +186,11 @@ func mapError(model string, err error) error {
 		switch ce.HTTPStatus {
 		case 401, 403:
 			kind = ai.KindAuth
+		case 404:
+			// 404 是**配置问题**，不是服务故障：模型名/版本在该账号下不存在。
+			// 归到 service_fault 会让调用方当成"服务端抽风"无限重试，而真相是
+			// 计费项映射到了不存在的模型——必须在错误分类上就分开。
+			kind = ai.KindModelNotFound
 		case 429:
 			kind = ai.KindRateLimited
 		}
